@@ -165,6 +165,14 @@ mod mask;
 pub mod upgrade;
 
 use bytes::Buf;
+#[cfg(feature = "permessage-deflate")]
+use permessage_deflate::Decoder;
+#[cfg(feature = "permessage-deflate")]
+use permessage_deflate::Encoder;
+#[cfg(feature = "permessage-deflate")]
+use permessage_deflate::EncoderConfig;
+#[cfg(feature = "permessage-deflate")]
+use permessage_deflate::Negotiated;
 
 use bytes::BytesMut;
 #[cfg(feature = "unstable-split")]
@@ -198,6 +206,11 @@ pub(crate) struct WriteHalf {
   auto_apply_mask: bool,
   writev_threshold: usize,
   write_buffer: Vec<u8>,
+  // Read by the compressed write path, which lands separately; this change
+  // only installs the field.
+  #[allow(dead_code)]
+  #[cfg(feature = "permessage-deflate")]
+  encoder: Option<Encoder>,
 }
 
 pub(crate) struct ReadHalf {
@@ -208,6 +221,11 @@ pub(crate) struct ReadHalf {
   writev_threshold: usize,
   max_message_size: usize,
   buffer: BytesMut,
+  // Read by the decompressing read path, which lands separately; this
+  // change only installs the field.
+  #[allow(dead_code)]
+  #[cfg(feature = "permessage-deflate")]
+  decoder: Option<Decoder>,
 }
 
 #[cfg(feature = "unstable-split")]
@@ -241,6 +259,44 @@ where
     WebSocketWrite {
       stream: write,
       write_half: WriteHalf::after_handshake(role),
+    },
+  )
+}
+
+/// Create a split `WebSocketRead`/`WebSocketWrite` pair holding the codec state
+/// agreed for a permessage-deflate extension.
+///
+/// Compression is not applied yet, exactly as in
+/// [`WebSocket::after_handshake_with_permessage_deflate`]: the codecs are
+/// installed and the read and write paths do not consult them.
+///
+/// `negotiated` is consumed once. The decoder moves into the `WebSocketRead`
+/// and the encoder into the `WebSocketWrite`, so neither half can reach the
+/// other's codec.
+///
+/// `role` must be the role of the handshake that produced `negotiated`; see
+/// [`WebSocket::after_handshake_with_permessage_deflate`].
+#[cfg(all(feature = "unstable-split", feature = "permessage-deflate"))]
+pub fn after_handshake_split_with_permessage_deflate<R, W>(
+  read: R,
+  write: W,
+  role: Role,
+  negotiated: Negotiated,
+  encoder_config: EncoderConfig,
+) -> (WebSocketRead<R>, WebSocketWrite<W>)
+where
+  R: AsyncRead + Unpin,
+  W: AsyncWrite + Unpin,
+{
+  let (encoder, decoder) = negotiated.into_codecs(encoder_config);
+  (
+    WebSocketRead {
+      stream: read,
+      read_half: ReadHalf::after_handshake_with_decoder(role, decoder),
+    },
+    WebSocketWrite {
+      stream: write,
+      write_half: WriteHalf::after_handshake_with_encoder(role, encoder),
     },
   )
 }
@@ -394,6 +450,40 @@ impl<'f, S> WebSocket<S> {
       stream,
       write_half: WriteHalf::after_handshake(role),
       read_half: ReadHalf::after_handshake(role),
+    }
+  }
+
+  /// Creates a new `WebSocket` holding the codec state agreed for a
+  /// permessage-deflate extension.
+  ///
+  /// Compression is not applied yet: this installs the codecs, and the read and
+  /// write paths do not consult them, so this socket's framing behaviour is
+  /// currently identical to [`WebSocket::after_handshake`].
+  ///
+  /// `negotiated` is consumed: it mints exactly one encoder and one decoder,
+  /// which move into the write and read halves respectively.
+  ///
+  /// `role` must be the role of the handshake that produced `negotiated`.
+  /// [`Negotiated`] exposes no role accessor, so this is asserted rather than
+  /// derived. Passing the other role misdirects masking -- unmasked client
+  /// frames, or masked server frames, which RFC 6455 section 5.1 forbids and
+  /// the peer closes on. It does not affect compression: `into_codecs` takes
+  /// no role, and the agreement resolves both directions itself.
+  #[cfg(feature = "permessage-deflate")]
+  pub fn after_handshake_with_permessage_deflate(
+    stream: S,
+    role: Role,
+    negotiated: Negotiated,
+    encoder_config: EncoderConfig,
+  ) -> Self
+  where
+    S: AsyncRead + AsyncWrite + Unpin,
+  {
+    let (encoder, decoder) = negotiated.into_codecs(encoder_config);
+    Self {
+      stream,
+      write_half: WriteHalf::after_handshake_with_encoder(role, encoder),
+      read_half: ReadHalf::after_handshake_with_decoder(role, decoder),
     }
   }
 
@@ -585,6 +675,19 @@ impl ReadHalf {
       writev_threshold: 1024,
       max_message_size: 64 << 20,
       buffer,
+      #[cfg(feature = "permessage-deflate")]
+      decoder: None,
+    }
+  }
+
+  #[cfg(feature = "permessage-deflate")]
+  pub(crate) fn after_handshake_with_decoder(
+    role: Role,
+    decoder: Decoder,
+  ) -> Self {
+    Self {
+      decoder: Some(decoder),
+      ..Self::after_handshake(role)
     }
   }
 
@@ -748,6 +851,19 @@ impl WriteHalf {
       vectored: true,
       writev_threshold: 1024,
       write_buffer: Vec::with_capacity(2),
+      #[cfg(feature = "permessage-deflate")]
+      encoder: None,
+    }
+  }
+
+  #[cfg(feature = "permessage-deflate")]
+  pub(crate) fn after_handshake_with_encoder(
+    role: Role,
+    encoder: Encoder,
+  ) -> Self {
+    Self {
+      encoder: Some(encoder),
+      ..Self::after_handshake(role)
     }
   }
 
@@ -814,4 +930,131 @@ mod tests {
     }
     assert_unsync::<WebSocket<tokio::net::TcpStream>>();
   };
+
+  /// Both sides of one real handshake, which is the only route to a
+  /// `Negotiated`: it has no public constructor. Client first, so each test
+  /// can pair an agreement with the role that produced it. Nothing here reads
+  /// a local or peer setting; the complement check is in the integration test.
+  #[cfg(feature = "permessage-deflate")]
+  fn agree() -> (Negotiated, Negotiated) {
+    use http::header::SEC_WEBSOCKET_EXTENSIONS;
+    use http::HeaderMap;
+    use permessage_deflate::ClientConfig;
+    use permessage_deflate::ClientOffer;
+    use permessage_deflate::PmdComposition;
+    use permessage_deflate::ServerConfig;
+    use permessage_deflate::ServerHandshake;
+
+    let config = ClientConfig::new();
+
+    let mut request = HeaderMap::new();
+    let offer = ClientOffer::install(config, &mut request)
+      .expect("the request carries no other offer");
+    let client = offer
+      .seal(&request)
+      .expect("the request is the one the offer was installed in");
+
+    let server = ServerHandshake::accept(ServerConfig::new(), &request)
+      .expect("the request is legal")
+      .expect("the server selects permessage-deflate");
+    let mut response = HeaderMap::new();
+    response.append(SEC_WEBSOCKET_EXTENSIONS, server.value().clone());
+
+    let server = server
+      .finish(&response, PmdComposition::Compatible)
+      .expect("the response is the server's own element")
+      .expect("the server selected it");
+    let client = client
+      .finish(&response, PmdComposition::Compatible)
+      .expect("the response refines the offer")
+      .expect("the server selected it");
+
+    (client, server)
+  }
+
+  /// Both halves armed, and both carrying the role the caller passed. The role
+  /// reaches only masking, which nothing here drives, so without the two role
+  /// assertions a constructor that substituted a fixed role would stay green.
+  #[cfg(feature = "permessage-deflate")]
+  fn check_unsplit(role: Role, negotiated: Negotiated) {
+    let (stream, _peer) = tokio::io::duplex(1);
+    let ws = WebSocket::after_handshake_with_permessage_deflate(
+      stream,
+      role,
+      negotiated,
+      EncoderConfig::new(),
+    );
+
+    assert!(ws.read_half.decoder.is_some(), "decoder installed");
+    assert!(ws.write_half.encoder.is_some(), "encoder installed");
+    assert!(ws.read_half.role == role, "read half keeps the role");
+    assert!(ws.write_half.role == role, "write half keeps the role");
+  }
+
+  /// As `check_unsplit`, through the distinct split constructor. The halves
+  /// cannot hold each other's codec -- `ReadHalf` has no encoder field and
+  /// `WriteHalf` has no decoder field -- so what is left to check is that one
+  /// agreement armed both.
+  #[cfg(all(feature = "permessage-deflate", feature = "unstable-split"))]
+  fn check_split(role: Role, negotiated: Negotiated) {
+    let (stream, _peer) = tokio::io::duplex(1);
+    let (read, write) = tokio::io::split(stream);
+    let (ws_read, ws_write) = after_handshake_split_with_permessage_deflate(
+      read,
+      write,
+      role,
+      negotiated,
+      EncoderConfig::new(),
+    );
+
+    assert!(ws_read.read_half.decoder.is_some(), "decoder installed");
+    assert!(ws_write.write_half.encoder.is_some(), "encoder installed");
+    assert!(ws_read.read_half.role == role, "read half keeps the role");
+    assert!(
+      ws_write.write_half.role == role,
+      "write half keeps the role"
+    );
+  }
+
+  // Each constructor takes both roles: a fixed role written inside one
+  // constructor survives a suite that only ever calls it with that role.
+  #[cfg(feature = "permessage-deflate")]
+  #[test]
+  fn pmd_unsplit_constructor_arms_both_halves() {
+    let (client, server) = agree();
+    check_unsplit(Role::Client, client);
+    check_unsplit(Role::Server, server);
+  }
+
+  #[cfg(all(feature = "permessage-deflate", feature = "unstable-split"))]
+  #[test]
+  fn pmd_split_constructor_gives_each_half_its_own_codec() {
+    let (client, server) = agree();
+    check_split(Role::Client, client);
+    check_split(Role::Server, server);
+  }
+
+  #[cfg(feature = "permessage-deflate")]
+  #[test]
+  fn role_only_constructors_stay_plain_with_the_feature_on() {
+    let (stream, _peer) = tokio::io::duplex(1);
+    let ws = WebSocket::after_handshake(stream, Role::Server);
+
+    assert!(ws.read_half.decoder.is_none(), "read half stays plain");
+    assert!(ws.write_half.encoder.is_none(), "write half stays plain");
+  }
+
+  #[cfg(all(feature = "permessage-deflate", feature = "unstable-split"))]
+  #[test]
+  fn role_only_split_constructor_stays_plain_with_the_feature_on() {
+    let (stream, _peer) = tokio::io::duplex(1);
+    let (read, write) = tokio::io::split(stream);
+    let (ws_read, ws_write) = after_handshake_split(read, write, Role::Server);
+
+    assert!(ws_read.read_half.decoder.is_none(), "read half stays plain");
+    assert!(
+      ws_write.write_half.encoder.is_none(),
+      "write half stays plain"
+    );
+  }
 }
