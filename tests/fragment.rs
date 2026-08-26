@@ -139,7 +139,9 @@ async fn a_non_final_data_start_mid_message_fails_every_later_read() {
   assert_refusal_is_terminal(
     vec![
       Frame::new(false, OpCode::Binary, None, b"one".to_vec().into()),
-      Frame::new(false, OpCode::Binary, None, b"two".to_vec().into()),
+      // Text, so this pair covers both data opcodes as well as both FIN shapes;
+      // the Binary sibling below covers the other data-start path.
+      Frame::new(false, OpCode::Text, None, b"two".to_vec().into()),
     ],
     Frame::new(true, OpCode::Continuation, None, b"three".to_vec().into()),
     WebSocketError::InvalidFragment,
@@ -234,4 +236,43 @@ async fn a_continuation_with_no_active_message_fails_every_later_read() {
     WebSocketError::InvalidContinuationFrame,
   )
   .await;
+}
+
+/// Section 8.1 requires failing the connection on invalid UTF-8. The queued
+/// continuation fits, so without the bit this hands back `"Hello after"`.
+#[tokio::test]
+async fn invalid_utf8_mid_message_fails_every_later_read() {
+  assert_refusal_is_terminal(
+    vec![
+      Frame::new(false, OpCode::Text, None, b"Hello ".to_vec().into()),
+      Frame::new(true, OpCode::Continuation, None, vec![0xF0, 0x28].into()),
+    ],
+    Frame::new(true, OpCode::Continuation, None, b"after".to_vec().into()),
+    WebSocketError::InvalidUTF8,
+  )
+  .await;
+}
+
+/// The over-limit continuation is non-final, so the peer is still mid-message
+/// when it is refused; the queued final continuation fits under the limit, so
+/// without the bit this completes the message it had just refused.
+#[tokio::test]
+async fn an_over_limit_continuation_fails_every_later_read() {
+  let (mut peer, socket) = tokio::io::duplex(1024);
+  let mut ws = WebSocket::after_handshake(socket, Role::Client);
+  ws.set_max_message_size(9);
+  let mut ws = FragmentCollector::new(ws);
+
+  let frames = encoded_frames(vec![
+    Frame::new(false, OpCode::Binary, None, b"12345".to_vec().into()),
+    Frame::new(false, OpCode::Continuation, None, b"67890".to_vec().into()),
+    Frame::new(true, OpCode::Continuation, None, b"xyz".to_vec().into()),
+  ]);
+  peer.write_all(&frames).await.unwrap();
+  drop(peer);
+
+  assert_frame_too_large(ws.read_frame().await);
+  for _ in 0..3 {
+    assert_connection_closed(ws.read_frame().await);
+  }
 }
