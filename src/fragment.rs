@@ -322,6 +322,11 @@ impl Fragments {
           }
 
           if frame.fin {
+            // A message that ends mid-codepoint is not valid UTF-8;
+            // `take_buffer` would silently drop the pending suffix.
+            if data.is_some() {
+              return Err(WebSocketError::InvalidUTF8);
+            }
             return Ok(Some(Frame::new(
               true,
               self.opcode,
