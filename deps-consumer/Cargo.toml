@@ -1,0 +1,33 @@
+# A production-only consumer of the published API, used to measure the
+# dependency graph a real dependent gets. fastwebsockets' own
+# `tokio = { features = ["full"] }` is a dev-dependency, so it is absent from
+# this graph entirely rather than filtered out by an edge selector.
+[package]
+name = "fastwebsockets-deps-consumer"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Every arm the graph gate names has to be reachable from here, so each
+# fastwebsockets feature under measurement forwards through a feature of this
+# crate rather than being fixed on the dependency.
+[features]
+permessage-deflate = ["fastwebsockets/permessage-deflate"]
+unstable-split = ["fastwebsockets/unstable-split"]
+
+[dependencies]
+fastwebsockets = { path = "..", default-features = false }
+# `io-util` is declared rather than inherited from fastwebsockets' own
+# activation of it: this crate uses `tokio::io` directly, and the union that
+# makes it available today is not this crate's to rely on.
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+
+# Keep this out of any workspace the parent may grow.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "deps_consumer"
+path = "src/main.rs"
+test = false
+doc = false
