@@ -229,9 +229,8 @@ impl Fragments {
   /// before touching the socket: RFC 6455 section 7.1.7 forbids processing
   /// further data from a peer after a failure.
   ///
-  /// One collector read now reports `ConnectionClosed` for two conditions,
-  /// this one and our own close still receiving data. Both mean stop, so they
-  /// share the variant deliberately.
+  /// `FragmentCollector::read_frame` also returns `ConnectionClosed` when
+  /// non-close data arrives after sending Close. Both conditions mean stop.
   fn ensure_live(&self) -> Result<(), WebSocketError> {
     if self.terminal {
       return Err(WebSocketError::ConnectionClosed);
@@ -406,9 +405,8 @@ mod tests {
     Frame::new(fin, OpCode::Binary, None, b"x".to_vec().into())
   }
 
-  /// Both collectors return before reaching `accumulate` a second time, so the
-  /// guard inside it has no observer on the public path. It is the contract
-  /// `Fragments` keeps whoever calls it, so it gets a row of its own.
+  // After an accumulation error, public collectors refuse to call `accumulate`
+  // again. This direct test preserves that terminal contract for `Fragments`.
   #[test]
   fn accumulate_refuses_every_frame_after_an_error() {
     let mut fragments = Fragments::new();

@@ -1,8 +1,10 @@
 //! An external consumer of the permessage-deflate embedding constructors.
 //!
 //! An integration test links the library as a separate crate, so every path
-//! this file takes is public API -- which the in-crate tests, reading
-//! `read_half.decoder` directly, cannot show.
+//! here is public API -- which the in-crate tests, reading `read_half.decoder`
+//! directly, cannot show. The role-only constructors must stay agreement-free
+//! with the feature on; proving they also compile with it off needs a consumer
+//! that builds without it, which this cannot be.
 
 use fastwebsockets::after_handshake_split_with_permessage_deflate;
 use fastwebsockets::Role;
@@ -17,22 +19,20 @@ use permessage_deflate::PmdComposition;
 use permessage_deflate::ServerConfig;
 use permessage_deflate::ServerHandshake;
 
-/// One real handshake, both sides of it: the client seals its own offer, the
-/// server answers with its own element, and both finish against that one
-/// response. `Negotiated` has no public constructor, so this is the only
-/// route an external caller has to it.
+/// One real handshake, both sides of it. `Negotiated` has no public
+/// constructor, so this is the only route an external caller has to one.
 ///
-/// The two sides are deliberately asymmetric, and two tests below depend on
-/// it. Under default configs every comparison in
-/// `each_sides_local_settings_are_the_others_peer_settings` would be
-/// `15 == 15` or `false == false`, which no local/peer mix-up can fail, and the
-/// six anchors in `both_constructors_are_reachable_from_outside_the_crate`
-/// would have nothing but `15` and `false` to assert.
+/// The two sides are deliberately asymmetric, and two rows depend on it: under
+/// default configs every comparison in
+/// `each_sides_local_settings_are_the_others_peer_settings` would be `15 == 15`
+/// or `false == false`, and the six anchors in
+/// `both_constructors_are_reachable_from_outside_the_crate` would have nothing
+/// but `15` and `false` to assert.
 ///
-/// Those anchors spell the settings out, so the numbers are the property rather
-/// than an expectation to bring up to date. Restoring defaults makes them fail;
-/// editing them to match takes one of the two booleans from `assert!` to
-/// `assert!(!...)`, and inverting a claim to get green is the signal to stop.
+/// The anchors spell the settings out, so the numbers are the property rather
+/// than an expectation to update. Restoring defaults makes them fail; editing
+/// them to match flips one `assert!` to `assert!(!...)`, and inverting a claim
+/// to get green is the signal to stop.
 fn agree() -> (Negotiated, Negotiated) {
   let config = ClientConfig::new()
     .client_max_window_bits(12)
@@ -70,12 +70,10 @@ fn agree() -> (Negotiated, Negotiated) {
 fn each_sides_local_settings_are_the_others_peer_settings() {
   let (client, server) = agree();
 
-  // Four pairs, and the asymmetric agreement gives each side a distinct value,
-  // so reading a local setting where a peer setting belongs fails here. What
-  // this cannot show is that the two agreements came from one exchange: two
-  // exchanges with the same configs produce the same values. The request being
-  // built by a real client rather than fabricated is a property of `agree`
-  // above, and nothing below asserts it.
+  // The asymmetric agreement gives each side a distinct value, so reading a
+  // local setting where a peer one belongs fails here. What this cannot show is
+  // that both agreements came from one exchange -- two exchanges with the same
+  // configs produce the same values, and only `agree` above binds that.
   assert_eq!(
     client.local_max_window_bits(),
     server.peer_max_window_bits(),
@@ -98,21 +96,20 @@ fn each_sides_local_settings_are_the_others_peer_settings() {
   );
 }
 
-/// Each agreement is consumed by the role that produced it. Passing the other
-/// role is caller error and nothing rejects it: `role` decides masking alone,
-/// so the socket would send unmasked client frames or masked server frames,
-/// which RFC 6455 section 5.1 forbids. Compression is unaffected -- the
-/// agreement resolves both directions itself.
+/// Each agreement is consumed by the role that produced it. The other role is
+/// caller error and nothing rejects it: `role` decides masking alone, so the
+/// socket would send unmasked client or masked server frames, which RFC 6455
+/// section 5.1 forbids. Compression is unaffected.
 ///
-/// Beyond the anchors, compiling is the assertion: neither socket exposes
-/// its role or codecs, so the in-crate tests are what bind that placement.
+/// Beyond the anchors, compiling is the assertion -- neither socket exposes
+/// its role or codecs, so the in-crate rows bind that placement.
 #[test]
 fn both_constructors_are_reachable_from_outside_the_crate() {
   let (client, server) = agree();
 
   // Every pair in `each_sides_local_settings_are_the_others_peer_settings`
-  // survives a coherent local/peer inversion, so only an absolute value
-  // identifies which agreement is which before each is paired with a role.
+  // survives a coherent local/peer inversion, so only an absolute value says
+  // which agreement is which before each is paired with a role.
   assert_eq!(client.local_max_window_bits(), 12);
   assert_eq!(client.peer_max_window_bits(), 10);
   assert_eq!(server.local_max_window_bits(), 10);

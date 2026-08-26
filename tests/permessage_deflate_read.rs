@@ -1,9 +1,14 @@
 //! The receive half of permessage-deflate, driven through the public API.
 //!
-//! Every row writes real frame bytes into a socket and reads back what the
-//! library hands an application, so nothing here depends on crate internals.
-//! The compressed bytes come from core's own encoder, which is the only thing
-//! that can produce a stream this crate's decoder is supposed to accept.
+//! Rows write real frame bytes and read back what an application would get, so
+//! nothing here depends on crate internals. Client-to-server bytes come from
+//! the negotiated client encoder, so the decoder sees a stream a conformant
+//! peer would send.
+//!
+//! A row expecting an error must guarantee its read terminates: most drop the
+//! writing half so a wrong accept ends at EOF, and the rows that hold the peer
+//! open on purpose bound the read with a timeout instead. Without one or the
+//! other, a wrong accept waits forever rather than failing.
 
 use fastwebsockets::FragmentCollector;
 use fastwebsockets::Frame;
@@ -31,9 +36,8 @@ const BINARY: u8 = OpCode::Binary as u8;
 const CONTINUATION: u8 = OpCode::Continuation as u8;
 const PING: u8 = OpCode::Ping as u8;
 
-/// One real handshake, both sides of it. The client's encoder and the server's
-/// decoder are the matched pair for the client-to-server direction, which is
-/// the direction every row below sends in.
+/// One real handshake. The client's encoder and the server's decoder are the
+/// matched pair for client-to-server, the direction every row sends in.
 fn agree() -> (Negotiated, Negotiated) {
   let config = ClientConfig::new();
 
@@ -116,17 +120,8 @@ fn raw_frame(
   out
 }
 
-/// Every row below that expects an error drops the writing half first, so a
-/// change that wrongly accepts the frame ends the read at EOF. Without that a
-/// wrong accept can leave the read pending forever, and a row that hangs is
-/// indistinguishable from one that passes.
-fn assert_error<T>(result: Result<T, WebSocketError>, expected: &str) {
-  let error = result.err().expect("this row is an error");
-  assert_eq!(format!("{error}"), expected);
-}
-
-/// The oracle for rows about behaviour. `assert_error` stays where the row
-/// exists to freeze the public text, which a variant cannot observe.
+/// Error assertions match variants. Exact `Display` text is also asserted
+/// where the text itself is contract rather than diagnostics.
 macro_rules! assert_error_variant {
   ($result:expr, $variant:pat) => {{
     let error = $result.err().expect("this row is an error");
@@ -156,8 +151,7 @@ async fn a_compressed_message_split_across_fragments_arrives_whole() {
   let compressed = compress(&mut encoder, b"fragmented and compressed");
   let (head, tail) = compressed.split_at(compressed.len() / 2);
 
-  // RSV1 on the first fragment only, which is what RFC 7692 section 6 allows
-  // and what core's encoder documents its bytes may be framed as.
+  // RFC 7692 section 6: RSV1 on the first fragment only.
   let mut frames = raw_frame(false, true, BINARY, None, head);
   frames.extend(raw_frame(true, false, CONTINUATION, None, tail));
   peer.write_all(&frames).await.unwrap();
@@ -167,10 +161,9 @@ async fn a_compressed_message_split_across_fragments_arrives_whole() {
 }
 
 /// A control frame may interleave a fragmented message without being part of
-/// it, so it must leave the compressed-mode bookkeeping alone: the
-/// continuation is only decompressed if the Ping left the mode set.
-/// `auto_pong` answers the Ping inside the library, so one read still yields
-/// one whole message.
+/// it, so it must leave compressed mode set -- the continuation is only
+/// decompressed if it is. `auto_pong` answers the Ping, so one read still
+/// yields one whole message.
 #[tokio::test]
 async fn a_control_frame_between_compressed_fragments_keeps_the_mode() {
   let (mut peer, ws, mut encoder) = client_to_server();
@@ -187,19 +180,15 @@ async fn a_control_frame_between_compressed_fragments_keeps_the_mode() {
   assert_eq!(frame.payload, b"a ping in the middle");
 }
 
-/// RFC 6455 section 5.4 forbids interleaving two messages' fragments, and that
-/// rule does not care whether the open message is compressed. The restart is
-/// plain on purpose: a compressed one would also run the decoder, and then a
-/// codec error could carry the row instead of the fragmentation rule.
+/// RFC 6455 section 5.4 forbids interleaving, whether or not the open message
+/// is compressed. The restart is plain on purpose: a compressed one would also
+/// run the decoder, and a codec error could carry the row instead.
 ///
 /// A valid frame is queued behind the refusal, so a collector that recovered
-/// would deliver `after` rather than failing.
+/// would deliver `after`.
 ///
-/// The read half refuses a restart during a compressed message before the
-/// accumulator sees it, so this row binds that guard and not the accumulator's
-/// own data-start refusal: removing `Fragments`' refusal leaves this row green.
-/// The later reads therefore repeat the read half's cause rather than the
-/// accumulator's shared `Connection is closed`.
+/// This binds the read half's guard, not the accumulator's: removing
+/// `Fragments`' own data-start refusal leaves the row green.
 async fn assert_compressed_restart_is_terminal(second_fin: bool) {
   let (mut peer, ws, mut encoder) = client_to_server();
   let mut ws = FragmentCollector::new(ws);
@@ -237,16 +226,14 @@ async fn a_final_restart_during_a_compressed_message_is_terminal() {
   assert_compressed_restart_is_terminal(true).await;
 }
 
-/// The same restart against the raw `read_frame` path, which the collector rows
-/// cannot speak for: `ReadHalf` owns the decoder and the compressed-message
-/// mode, and the collector refuses the restart whichever way `ReadHalf` routed
-/// it.
+/// The same restart against the raw `read_frame` path. The collector rows
+/// cannot speak for it: `ReadHalf` owns the decoder and the mode, and the
+/// collector refuses the restart whichever way `ReadHalf` routed it.
 ///
-/// Unlike every other error row here, `peer` stays open on purpose. A valid
-/// continuation is queued behind the refusal, so a read that answered from the
-/// stream would deliver `after`; once that is consumed, a read that touched the
-/// stream would block on a socket that will never carry another byte. The
-/// timeout makes that second case a failure rather than a hang.
+/// `peer` is held open, so the read is bounded by a timeout rather than by
+/// EOF. A valid continuation is queued, so a read answering from the stream
+/// delivers `after`; once consumed, a read that touched the stream blocks
+/// forever, and the timeout makes that a failure.
 async fn assert_raw_compressed_restart_is_terminal(second_fin: bool) {
   let (mut peer, mut ws, mut encoder) = client_to_server();
   let compressed = compress(&mut encoder, b"interrupted");
@@ -296,9 +283,8 @@ enum RestartShape {
   MaskKeyWithheld,
 }
 
-/// The maximum these rows run under. Below 126 so a whole advertised length
-/// fits the base header, which keeps `AtMaximum` a statement about the size
-/// policy rather than about bytes that never arrived.
+/// Below 126, so an advertised length fits the base header and `AtMaximum`
+/// says something about the size policy, not about bytes that never arrived.
 const HEADER_ROW_MAXIMUM: usize = 100;
 
 fn restart_header(
@@ -319,25 +305,22 @@ fn restart_header(
   vec![first, second]
 }
 
-/// The restart refused from its base header alone, which is the earliest point
-/// RFC 6455 section 5.4 can be applied to it.
+/// The restart refused from its base header alone, the earliest point RFC 6455
+/// section 5.4 can apply to it.
 ///
-/// The peer is held open and the restart's payload is never written, so a guard
-/// that runs after the length or payload stage cannot answer at all — it waits
-/// for bytes nobody will send. The timeout makes that a failure, not a hang.
+/// The peer is held open and the restart's payload is never written, so a
+/// guard running after the length or payload stage cannot answer *this* way:
+/// it consumes the base header first, then either returns a competing size
+/// error or blocks on bytes nobody will send. The first read's variant tells
+/// those apart, and the timeout turns the block into a failure.
 ///
-/// The valid frame is queued only after the first read has returned: queued
-/// earlier, the refusal itself could consume it. It gives "without touching
-/// the stream" an observable consequence -- this restart's payload is never
-/// written, so a read that advanced past the retained header finds bytes that
-/// are not a frame, and answers the wrong error or blocks. The loop refuses
-/// both. Its delivery arm is unreachable for that reason and stays defensive;
-/// `assert_raw_compressed_restart_is_terminal` writes whole frames and is
-/// where it can fire.
+/// The valid frame is queued only after the first read returns; queued
+/// earlier, the refusal could consume it. Its delivery arm is unreachable for
+/// that reason and stays defensive; `assert_raw_compressed_restart_is_terminal`
+/// writes whole frames and is where it can fire.
 ///
-/// Neither arm says which mechanism repeated the refusal. A re-parse of the
-/// retained header and a stored cause are identical from out here, and only
-/// the first exists.
+/// Neither arm says which mechanism repeated the refusal: a re-parse and a
+/// stored cause are identical from out here, and only the first exists.
 async fn assert_restart_header_is_terminal(
   second_fin: bool,
   second_rsv1: bool,
@@ -441,12 +424,11 @@ async fn a_final_compressed_restart_header_without_its_length_is_terminal() {
 }
 
 /// Opcode and reserved-bit validation sits above the interleave guard, so an
-/// open compressed message must not convert either into `InvalidFragment`.
+/// open compressed message must not turn either into `InvalidFragment`.
 ///
-/// Neither error is sticky, and neither needs to be: both are raised before the
-/// base header is consumed, so a later read re-parses the same two buffered
-/// bytes and fails identically. Nothing further is written and the peer stays
-/// open, so a read that went back to the stream would block instead.
+/// Neither error needs to be sticky: both are raised before the base header is
+/// consumed, so a later read re-parses the same two bytes and fails the same
+/// way. The peer stays open, so a read that went to the stream would block.
 async fn assert_header_error_precedes_the_guard(
   first_byte: u8,
   is_expected: fn(&WebSocketError) -> bool,
@@ -501,7 +483,10 @@ async fn rsv2_and_rsv3_are_rejected_whatever_is_negotiated() {
     peer.write_all(&frame).await.unwrap();
     drop(peer);
 
-    assert_error(ws.read_frame().await, "Reserved bits are not zero");
+    assert_error_variant!(
+      ws.read_frame().await,
+      WebSocketError::ReservedBitsNotZero
+    );
   }
 }
 
@@ -515,7 +500,10 @@ async fn rsv1_on_a_control_frame_is_rejected() {
     .unwrap();
   drop(peer);
 
-  assert_error(ws.read_frame().await, "Reserved bits are not zero");
+  assert_error_variant!(
+    ws.read_frame().await,
+    WebSocketError::ReservedBitsNotZero
+  );
 }
 
 #[tokio::test]
@@ -530,13 +518,15 @@ async fn rsv1_on_a_continuation_is_rejected() {
   drop(peer);
 
   ws.read_frame().await.expect("the first fragment is legal");
-  assert_error(ws.read_frame().await, "Reserved bits are not zero");
+  assert_error_variant!(
+    ws.read_frame().await,
+    WebSocketError::ReservedBitsNotZero
+  );
 }
 
-/// The opt-out contract has to hold uniformly, which is the point of the
-/// forced-unmask exception: a caller that turned auto-unmask off calls
-/// `unmask()` on whatever arrives, without inspecting RSV1 first. Same payload
-/// out of both, or that caller has to know which kind of frame it is holding.
+/// A caller that turned auto-unmask off calls `unmask()` on whatever arrives
+/// without inspecting RSV1, so both kinds must yield the same payload -- or
+/// that caller has to know which kind it is holding.
 #[tokio::test]
 async fn the_public_unmask_yields_one_plaintext_under_the_opt_out() {
   const PAYLOAD: &[u8] = b"same bytes either way";
@@ -584,14 +574,13 @@ async fn plain_wire_length_of_exactly_the_maximum_is_rejected() {
     .unwrap();
   drop(peer);
 
-  assert_error(ws.read_frame().await, "Frame too large");
+  assert_error_variant!(ws.read_frame().await, WebSocketError::FrameTooLarge);
 }
 
-/// The decompressed operand accumulates across the message's fragments, so this
-/// pair is bound to the configured maximum and not to either fragment's own
-/// size. The raw socket is deliberate: `FragmentCollector` applies its own
-/// cumulative check to the decompressed bytes and reports the same error, so
-/// behind it neither row could say whether the codec's limit ever fired.
+/// The decompressed operand accumulates across fragments, so this pair binds
+/// the configured maximum, not either fragment's size. The raw socket is
+/// deliberate: `FragmentCollector` reports the same error from its own
+/// cumulative check, so behind it neither row could attribute the refusal.
 #[tokio::test]
 async fn a_fragmented_message_one_below_the_maximum_is_accepted() {
   let (mut peer, mut ws, mut encoder) = client_to_server();
@@ -671,8 +660,11 @@ async fn a_codec_error_fails_every_later_read_without_reading_another_frame() {
   peer.write_all(&frames).await.unwrap();
   drop(peer);
 
-  assert_error(ws.read_frame().await, "permessage-deflate codec failed");
-  assert_error(ws.read_frame().await, "permessage-deflate codec failed");
+  // Freeze the public `Compression` display text here: it is contract, not
+  // diagnostics. The second read checks the variant.
+  let error = ws.read_frame().await.err().expect("this row is an error");
+  assert_eq!(format!("{error}"), "permessage-deflate codec failed");
+  assert_error_variant!(ws.read_frame().await, WebSocketError::Compression(_));
 }
 
 #[cfg(feature = "unstable-split")]
@@ -704,18 +696,15 @@ async fn a_compressed_message_reaches_a_split_read_half() {
   assert_eq!(frame.payload, b"split and compressed");
 }
 
-/// RFC 6455 section 5.2 says an endpoint receiving an undefined reserved bit
-/// must fail the connection, so the rejection has to stick. It does, and by
-/// construction rather than by a flag: the RSV check runs before the header
-/// bytes are consumed, so every later read re-reads the same two bytes and
-/// fails on them again instead of resynchronising onto a later frame.
+/// RFC 6455 section 5.2 requires failing the connection, so the rejection must
+/// stick -- and it does by construction, not by a flag: the RSV check runs
+/// before the header bytes are consumed, so every later read re-reads them.
 ///
-/// The illegal frames carry no payload on purpose. With a payload, the byte left
-/// in the buffer is the one a resynchronising read would parse as a header, and
-/// a byte that happens to have RSV bits set -- `b'x'` is `0x78`, which has all
-/// three -- makes a resynchronised read fail with this same error for an
-/// unrelated reason. Empty payloads put the next frame's real header there
-/// instead, so resynchronising delivers `after` and the row fails.
+/// The illegal frames carry no payload on purpose. A leftover payload byte is
+/// what a resynchronising read would parse as a header, and `b'x'` is `0x78`
+/// with all three RSV bits set -- so the row would pass for an unrelated
+/// reason. Empty payloads put the next frame's real header there instead, so
+/// resynchronising delivers `after` and the row fails.
 #[tokio::test]
 async fn an_illegal_rsv1_frame_fails_every_later_read() {
   // A decoder-less socket belongs here too: it takes a different route to the
@@ -737,7 +726,10 @@ async fn an_illegal_rsv1_frame_fails_every_later_read() {
     drop(peer);
 
     for _ in 0..3 {
-      assert_error(ws.read_frame().await, "Reserved bits are not zero");
+      assert_error_variant!(
+        ws.read_frame().await,
+        WebSocketError::ReservedBitsNotZero
+      );
     }
   }
 }

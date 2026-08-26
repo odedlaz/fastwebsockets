@@ -136,10 +136,8 @@ pub struct Frame<'f> {
   mask: Option<[u8; 4]>,
   /// The payload of the frame.
   pub payload: Payload<'f>,
-  /// Whether this frame arrived carrying RSV1, which a negotiated
-  /// permessage-deflate reads as "this message is compressed". Cleared once the
-  /// read path has decompressed the payload, so a frame the caller can see
-  /// never claims compression that has not been undone.
+  /// RSV1 as it arrived. With permessage-deflate negotiated, "this message is
+  /// compressed". Cleared on decompress, so a caller never sees it still set.
   #[cfg(feature = "permessage-deflate")]
   pub(crate) rsv1: bool,
 }
@@ -244,20 +242,16 @@ impl<'f> Frame<'f> {
     }
   }
 
-  /// Taken by value so the parser's single construction site does not need a
-  /// `mut` binding that only exists when the feature is on.
+  /// By value, so the parser needs no feature-gated `mut` binding to build one.
   #[cfg(feature = "permessage-deflate")]
   pub(crate) fn with_rsv1(mut self, rsv1: bool) -> Self {
     self.rsv1 = rsv1;
     self
   }
 
-  /// The key and RSV1 go with the payload they described. Keeping the key would
-  /// let `unmask` XOR the plaintext back to ciphertext, or `fmt_head`
-  /// reserialize a decoded frame as still masked. RSV1 has no emitter to
-  /// mislead yet; clearing it keeps the invariant that a frame's flags describe
-  /// the payload it is currently carrying, which is what the write path will
-  /// serialize from.
+  /// Drops the mask key and RSV1 along with the payload they described. A kept
+  /// key would let `unmask` XOR the plaintext back, or `fmt_head` reserialize a
+  /// decoded frame as still masked.
   #[cfg(feature = "permessage-deflate")]
   pub(crate) fn install_decompressed(&mut self, payload: Vec<u8>) {
     self.payload = Payload::Owned(payload);
@@ -369,18 +363,13 @@ pub fn is_control(opcode: OpCode) -> bool {
 mod tests {
   use super::*;
 
-  /// `fmt_head` does not emit RSV1 until the write path lands, so the clear in
-  /// `install_decompressed` has no wire observer yet. Reading the private bit
-  /// keeps the decoded-frame invariant guarded until Stage 3 can assert it on
-  /// the wire.
+  // `fmt_head` does not emit RSV1, so the clear has no observable effect on the
+  // wire; assert on the private bit instead.
   #[test]
   fn install_decompressed_clears_rsv1() {
     let mut frame =
       Frame::binary(b"compressed".to_vec().into()).with_rsv1(true);
-    assert!(
-      frame.rsv1,
-      "the row starts from a frame claiming compression"
-    );
+    assert!(frame.rsv1);
 
     frame.install_decompressed(b"plain".to_vec());
 

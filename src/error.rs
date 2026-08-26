@@ -46,9 +46,8 @@ pub enum WebSocketError {
   SendError(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
   /// A negotiated permessage-deflate codec failed.
   ///
-  /// Deliberately not a `#[from]` conversion: a message that decompressed past
-  /// the configured maximum is the existing `FrameTooLarge` condition, and an
-  /// automatic `?` conversion here would route it to this variant instead.
+  /// Not a `#[from]`: an over-size message is the existing `FrameTooLarge`
+  /// condition, and `?` would route it here instead.
   #[cfg(feature = "permessage-deflate")]
   #[error("permessage-deflate codec failed")]
   Compression(#[source] permessage_deflate::CodecError),

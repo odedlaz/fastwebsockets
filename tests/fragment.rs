@@ -82,31 +82,42 @@ async fn split_fragment_collector_rejects_aggregate_binary_over_limit() {
   );
 }
 
-fn assert_error<T>(result: Result<T, WebSocketError>, expected: &str) {
+fn assert_error<T>(
+  result: Result<T, WebSocketError>,
+  expected: WebSocketError,
+) {
   let error = result.err().expect("this row is an error");
-  assert_eq!(format!("{error}"), expected);
+  assert_eq!(
+    std::mem::discriminant(&error),
+    std::mem::discriminant(&expected),
+    "expected {expected}, got {error}"
+  );
 }
 
 /// Prints the payload on a wrong accept, so a run without the terminal bit
-/// shows the refused message being completed rather than only failing.
+/// shows what was delivered after the failure, not just that a read succeeded.
 fn assert_connection_closed(result: Result<Frame<'_>, WebSocketError>) {
   match result {
     Ok(frame) => panic!(
       "a queued frame was delivered after a failed message: {:?}",
       String::from_utf8_lossy(&frame.payload)
     ),
-    Err(error) => assert_eq!(format!("{error}"), "Connection is closed"),
+    Err(error) => assert_eq!(
+      std::mem::discriminant(&error),
+      std::mem::discriminant(&WebSocketError::ConnectionClosed),
+      "expected a closed connection, got {error}"
+    ),
   }
 }
 
 /// RFC 6455 section 7.1.7 forbids processing further peer data once the
-/// connection has failed, and no error path clears the accumulator. Each row
-/// queues a valid frame behind the refusal, so a collector that recovers
-/// completes the message it had already rejected.
+/// connection has failed. Each row queues valid data behind the refusal, so
+/// recovery would either complete a rejected active message or accept fresh
+/// peer data after failure.
 async fn assert_refusal_is_terminal(
   refused: Vec<Frame<'static>>,
   queued: Frame<'static>,
-  first: &str,
+  first: WebSocketError,
 ) {
   let (mut peer, socket) = tokio::io::duplex(1024);
   let ws = WebSocket::after_handshake(socket, Role::Client);
@@ -131,7 +142,7 @@ async fn a_non_final_data_start_mid_message_fails_every_later_read() {
       Frame::new(false, OpCode::Binary, None, b"two".to_vec().into()),
     ],
     Frame::new(true, OpCode::Continuation, None, b"three".to_vec().into()),
-    "Invalid fragment",
+    WebSocketError::InvalidFragment,
   )
   .await;
 }
@@ -144,7 +155,7 @@ async fn a_final_data_start_mid_message_fails_every_later_read() {
       Frame::new(true, OpCode::Binary, None, b"two".to_vec().into()),
     ],
     Frame::new(true, OpCode::Continuation, None, b"three".to_vec().into()),
-    "Invalid fragment",
+    WebSocketError::InvalidFragment,
   )
   .await;
 }
@@ -167,7 +178,7 @@ async fn a_terminal_read_does_not_wait_on_the_socket() {
   let refusal = tokio::time::timeout(Duration::from_secs(5), ws.read_frame())
     .await
     .expect("the accumulator refuses the second start without waiting for it");
-  assert_error(refusal, "Invalid fragment");
+  assert_error(refusal, WebSocketError::InvalidFragment);
   let later = tokio::time::timeout(Duration::from_secs(5), ws.read_frame())
     .await
     .expect("a terminal read returns without reading a frame");
@@ -200,7 +211,7 @@ async fn a_split_terminal_read_does_not_wait_on_the_socket() {
   )
   .await
   .expect("the accumulator refuses the second start without waiting for it");
-  assert_error(refusal, "Invalid fragment");
+  assert_error(refusal, WebSocketError::InvalidFragment);
   let later = tokio::time::timeout(
     Duration::from_secs(5),
     ws.read_frame(&mut |_| async { Ok::<(), std::io::Error>(()) }),
@@ -220,7 +231,7 @@ async fn a_continuation_with_no_active_message_fails_every_later_read() {
       b"three".to_vec().into(),
     )],
     Frame::new(true, OpCode::Binary, None, b"after".to_vec().into()),
-    "Invalid continuation frame",
+    WebSocketError::InvalidContinuationFrame,
   )
   .await;
 }

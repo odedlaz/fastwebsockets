@@ -73,9 +73,8 @@
 //! }
 //! ```
 //!
-//! _permessage-deflate is not supported yet. Supported means both directions:
-//! incoming compressed messages are already decompressed, and this flips when
-//! the write path compresses outgoing ones._
+//! _permessage-deflate: incoming messages are decompressed, outgoing are not
+//! compressed yet._
 //!
 //! ## HTTP Upgrades
 //!
@@ -212,8 +211,7 @@ pub(crate) struct WriteHalf {
   auto_apply_mask: bool,
   writev_threshold: usize,
   write_buffer: Vec<u8>,
-  // Read by the compressed write path, which lands separately; this change
-  // only installs the field.
+  // Installed for the write path; nothing consults it yet.
   #[allow(dead_code)]
   #[cfg(feature = "permessage-deflate")]
   encoder: Option<Encoder>,
@@ -229,20 +227,16 @@ pub(crate) struct ReadHalf {
   buffer: BytesMut,
   #[cfg(feature = "permessage-deflate")]
   decoder: Option<Decoder>,
-  // RFC 7692 section 6 puts RSV1 on the first fragment only, so a continuation
-  // carries no bit of its own and this is what routes it.
+  // RFC 7692 section 6 puts RSV1 on the first fragment only, so continuations
+  // carry no bit of their own and route from here.
   #[cfg(feature = "permessage-deflate")]
   compressed_message: bool,
-  // A codec error is the one failure worth storing: it is raised after the base
-  // header is consumed, so nothing is left to re-parse and a later read would
-  // go to the stream for the next message. A failure raised before that
-  // consumption needs no storage -- the interleave guard leaves its two header
-  // bytes buffered, so every later read re-parses them and refuses identically.
-  // Parser errors raised for every socket stay non-terminal, as without this
-  // feature.
-  //
-  // Kept as the codec's own error rather than the `WebSocketError` it maps to:
-  // a replayed cause must be `Copy`, and `WebSocketError` is not.
+  // A codec error is raised after the base header is consumed, so nothing is
+  // left to re-parse and it has to be replayed from here. It is the only
+  // failure stored: the interleave guard refuses from the retained base header,
+  // and upstream's control and size checks run after consumption too but stay
+  // non-terminal, as they are without this feature. Stored as the codec's own
+  // error because a replayed cause must be `Copy` and `WebSocketError` is not.
   #[cfg(feature = "permessage-deflate")]
   failed: Option<CodecError>,
 }
@@ -282,21 +276,13 @@ where
   )
 }
 
-/// Create a split `WebSocketRead`/`WebSocketWrite` pair holding the codec state
-/// agreed for a permessage-deflate extension.
+/// Create a split `WebSocketRead`/`WebSocketWrite` pair holding the codec
+/// state agreed for a permessage-deflate extension.
 ///
-/// Incoming compressed messages are decompressed before they reach the
-/// caller, exactly as in
-/// [`WebSocket::after_handshake_with_permessage_deflate`]. Outgoing messages
-/// are not compressed yet: the encoder is installed and the write path does not
-/// consult it.
-///
-/// `negotiated` is consumed once. The decoder moves into the `WebSocketRead`
-/// and the encoder into the `WebSocketWrite`, so neither half can reach the
-/// other's codec.
-///
-/// `role` must be the role of the handshake that produced `negotiated`; see
-/// [`WebSocket::after_handshake_with_permessage_deflate`].
+/// Behaves as [`WebSocket::after_handshake_with_permessage_deflate`],
+/// including the requirement on `role`. `negotiated` is consumed once: the
+/// decoder moves into the read half and the encoder into the write half, so
+/// neither half can reach the other's codec.
 #[cfg(all(feature = "unstable-split", feature = "permessage-deflate"))]
 pub fn after_handshake_split_with_permessage_deflate<R, W>(
   read: R,
@@ -474,34 +460,31 @@ impl<'f, S> WebSocket<S> {
     }
   }
 
-  /// Creates a new `WebSocket` holding the codec state agreed for a
+  /// Creates a `WebSocket` holding the codec state agreed for a
   /// permessage-deflate extension.
   ///
-  /// Incoming compressed messages are decompressed before they reach the
-  /// caller. Outgoing messages are not compressed yet: the encoder is
-  /// installed and the write path does not consult it.
+  /// Incoming compressed messages are decompressed before the caller sees them.
+  /// Outgoing messages are not compressed yet.
   ///
-  /// `negotiated` is consumed: it mints exactly one encoder and one decoder,
-  /// which move into the write and read halves respectively.
+  /// `negotiated` is consumed: it mints one encoder and one decoder, which move
+  /// into the write and read halves.
   ///
   /// `role` must be the role of the handshake that produced `negotiated`.
-  /// [`Negotiated`] exposes no role accessor, so this is asserted rather than
-  /// derived. Passing the other role misdirects masking -- unmasked client
-  /// frames, or masked server frames, which RFC 6455 section 5.1 forbids and
-  /// the peer closes on. It does not affect compression: `into_codecs` takes
-  /// no role, and the agreement resolves both directions itself.
+  /// [`Negotiated`] exposes no role accessor, so this is asserted, not derived.
+  /// The wrong role misdirects masking -- unmasked client frames, or masked
+  /// server frames, which RFC 6455 section 5.1 forbids and the peer closes on.
+  /// Compression is unaffected: the agreement resolves both directions itself.
   ///
   /// [`WebSocket::set_max_message_size`] now bounds two quantities: the
   /// compressed octets read from the socket, and what they inflate to. DEFLATE
-  /// expands incompressible input, so a peer's frame can exceed the maximum
-  /// compressed while its contents sit well under it -- enabling this extension
-  /// can refuse a message the same socket would have accepted plain.
+  /// expands incompressible input, so enabling this extension can refuse a
+  /// message the same socket would have accepted plain.
   ///
   /// A raw [`WebSocket::read_frame`] caller keeps the RFC 6455 section 5.4 duty
-  /// not to interleave two messages' fragments, with one exception this socket
-  /// takes over: a data start arriving while a compressed message is open is
-  /// refused with [`WebSocketError::InvalidFragment`], and every later read of
-  /// this direction repeats it without touching the stream.
+  /// not to interleave two messages' fragments, with one exception: a data start
+  /// arriving while a compressed message is open is refused with
+  /// [`WebSocketError::InvalidFragment`], and every later read repeats that
+  /// refusal without touching the stream.
   #[cfg(feature = "permessage-deflate")]
   pub fn after_handshake_with_permessage_deflate(
     stream: S,
@@ -756,8 +739,8 @@ impl ReadHalf {
     #[cfg(not(feature = "permessage-deflate"))]
     let compressed = false;
 
-    // A compressed payload is unmasked whatever the caller opted out of: the
-    // decoder is handed bytes, and masked bytes are not a DEFLATE stream.
+    // A compressed payload is unmasked even when `auto_apply_mask` is false:
+    // masked bytes are not a DEFLATE stream.
     if self.role == Role::Server && (self.auto_apply_mask || compressed) {
       frame.unmask()
     };
@@ -834,12 +817,11 @@ impl ReadHalf {
     let rsv2 = self.buffer[0] & 0b00100000 != 0;
     let rsv3 = self.buffer[0] & 0b00010000 != 0;
 
-    // The opcode is read before RSV1 is judged, because whether RSV1 is legal
-    // depends on it: this extension defines the bit for data frames only.
+    // Opcode first: RSV1 is legal only on data frames.
     let opcode = frame::OpCode::try_from(self.buffer[0] & 0b00001111)?;
 
-    // RFC 6455 section 5.2 gives RSV2 and RSV3 no meaning, and no extension
-    // here ever defines them.
+    // RFC 6455 section 5.2 leaves RSV2 and RSV3 undefined, and nothing here
+    // defines them.
     if rsv2 || rsv3 {
       return Err(WebSocketError::ReservedBitsNotZero);
     }
@@ -848,16 +830,14 @@ impl ReadHalf {
       return Err(WebSocketError::ReservedBitsNotZero);
     }
 
-    // RFC 6455 section 5.4 forbids interleaving two messages' fragments, and
-    // the base header alone decides it. Refusing before the length and payload
-    // stages keeps the parser from reserving toward `max_message_size` and
-    // awaiting bytes for a frame already known to be invalid, and stops the
-    // size check below answering `FrameTooLarge` in place of this rule.
+    // RFC 6455 section 5.4 forbids interleaving two messages' fragments, and the
+    // base header alone decides it. Refusing here keeps the parser from reserving
+    // toward `max_message_size` for a frame already known bad, and stops the size
+    // check below answering `FrameTooLarge` in its place.
     //
-    // Returning here leaves the two header bytes buffered, which is what makes
-    // the refusal stick without storing anything: every later read re-parses
-    // them and refuses identically, reading no input. Consuming before
-    // refusing, here or below `advance(2)`, would break that.
+    // The two header bytes stay buffered, which is what makes the refusal stick
+    // with nothing stored: every later read re-parses them and refuses the same
+    // way, reading no input. Consuming before refusing would break that.
     #[cfg(feature = "permessage-deflate")]
     if self.compressed_message
       && matches!(opcode, OpCode::Text | OpCode::Binary)
@@ -925,12 +905,11 @@ impl ReadHalf {
     Ok(frame)
   }
 
-  /// Whether RSV1 on `opcode` means "this message is compressed" here.
+  /// Whether RSV1 on `opcode` means "this message is compressed".
   ///
   /// RFC 6455 section 5.2 makes a reserved bit an error unless a negotiated
-  /// extension defines it, and RFC 7692 section 6 defines it for the first
-  /// frame of a data message only -- never a control frame, never a
-  /// continuation. Without a decoder nothing defined the bit at all.
+  /// extension defines it, and RFC 7692 section 6 defines it for the first frame
+  /// of a data message only. Without a decoder, nothing defined it at all.
   #[cfg(feature = "permessage-deflate")]
   fn rsv1_is_legal(&self, opcode: OpCode) -> bool {
     self.decoder.is_some() && matches!(opcode, OpCode::Text | OpCode::Binary)
@@ -941,12 +920,8 @@ impl ReadHalf {
     false
   }
 
-  /// Whether this frame's payload is compressed, and the message-mode
-  /// bookkeeping that answers it for continuations.
-  ///
-  /// Infallible: it reads and updates the message mode and nothing else. The
-  /// refusals this path owns are raised elsewhere -- the interleave guard in
-  /// the header parser, before the frame exists, and the codec in `decompress`.
+  /// Whether this fragment's payload is compressed, tracking message mode for
+  /// continuations.
   #[cfg(feature = "permessage-deflate")]
   fn compressed_fragment(&mut self, frame: &Frame<'_>) -> bool {
     match frame.opcode {
@@ -961,8 +936,7 @@ impl ReadHalf {
         }
         compressed
       }
-      // A control frame may interleave a fragmented message and is never part
-      // of it, so it neither reads nor disturbs the mode.
+      // A control frame may interleave a message but is never part of it.
       _ => false,
     }
   }
@@ -974,20 +948,15 @@ impl ReadHalf {
     &mut self,
     frame: &mut Frame<'_>,
   ) -> Result<(), WebSocketError> {
-    // `max_message_size` measures two different quantities once compression is
-    // on. `parse_frame_header` spends it on the compressed octets read from the
-    // socket; this spends it on what those octets inflate to, which is the only
-    // one of the two a decompression bomb moves. The compressed quantity is per
-    // frame, while the decompressed one accumulates across the message's
-    // fragments inside the codec, so every fragment is passed the same limit
-    // rather than a remaining balance. The host rejects a message of
-    // exactly the maximum while the codec rejects only past its ceiling, so the
-    // strict maximum `M` converts to the inclusive ceiling `M - 1`. `M = 0`
-    // cannot arrive: the wire check rejects every frame before this runs.
+    // The compressed bound is per frame; the decompressed one accumulates across
+    // the message inside the codec, so every fragment gets the same limit rather
+    // than a remaining balance. `max_message_size` is a strict maximum and the
+    // codec's ceiling is inclusive, hence `- 1`, which cannot underflow: the wire
+    // check rejects every frame before this runs.
     let limit =
       DecompressedLimit::bytes(self.max_message_size.saturating_sub(1));
-    // `rsv1_is_legal` refuses the bit without a decoder, so this is the same
-    // rejection arriving one step later rather than a second policy.
+    // `rsv1_is_legal` already refused the bit without a decoder. Same rejection,
+    // one step later.
     let Some(decoder) = self.decoder.as_mut() else {
       return Err(WebSocketError::ReservedBitsNotZero);
     };
@@ -1005,8 +974,7 @@ impl ReadHalf {
   }
 }
 
-/// A message over the ceiling keeps reporting as the host's existing
-/// over-capacity condition, whichever of the two operands measured it.
+/// Over-capacity keeps reporting as `FrameTooLarge`, whichever limit caught it.
 #[cfg(feature = "permessage-deflate")]
 fn codec_error(error: CodecError) -> WebSocketError {
   match error {
@@ -1104,10 +1072,9 @@ mod tests {
     assert_unsync::<WebSocket<tokio::net::TcpStream>>();
   };
 
-  /// Both sides of one real handshake, which is the only route to a
-  /// `Negotiated`: it has no public constructor. Client first, so each test
-  /// can pair an agreement with the role that produced it. Nothing here reads
-  /// a local or peer setting; the complement check is in the integration test.
+  /// A real handshake is the only route to a `Negotiated`: it has no public
+  /// constructor. Client first, so each test can pair an agreement with the role
+  /// that produced it.
   #[cfg(feature = "permessage-deflate")]
   fn agree() -> (Negotiated, Negotiated) {
     use http::header::SEC_WEBSOCKET_EXTENSIONS;
@@ -1145,11 +1112,11 @@ mod tests {
     (client, server)
   }
 
-  /// Both halves armed, and both carrying the role the caller passed. The role
-  /// reaches only masking, which nothing here drives, so without the two role
-  /// assertions a constructor that substituted a fixed role would stay green.
   #[cfg(feature = "permessage-deflate")]
-  fn check_unsplit(role: Role, negotiated: Negotiated) {
+  fn assert_unsplit_arms_both_halves_and_keeps_the_role(
+    role: Role,
+    negotiated: Negotiated,
+  ) {
     let (stream, _peer) = tokio::io::duplex(1);
     let ws = WebSocket::after_handshake_with_permessage_deflate(
       stream,
@@ -1164,12 +1131,11 @@ mod tests {
     assert!(ws.write_half.role == role, "write half keeps the role");
   }
 
-  /// As `check_unsplit`, through the distinct split constructor. The halves
-  /// cannot hold each other's codec -- `ReadHalf` has no encoder field and
-  /// `WriteHalf` has no decoder field -- so what is left to check is that one
-  /// agreement armed both.
   #[cfg(all(feature = "permessage-deflate", feature = "unstable-split"))]
-  fn check_split(role: Role, negotiated: Negotiated) {
+  fn assert_split_gives_each_half_its_own_codec_and_keeps_the_role(
+    role: Role,
+    negotiated: Negotiated,
+  ) {
     let (stream, _peer) = tokio::io::duplex(1);
     let (read, write) = tokio::io::split(stream);
     let (ws_read, ws_write) = after_handshake_split_with_permessage_deflate(
@@ -1189,22 +1155,27 @@ mod tests {
     );
   }
 
-  // Each constructor takes both roles: a fixed role written inside one
-  // constructor survives a suite that only ever calls it with that role.
   #[cfg(feature = "permessage-deflate")]
   #[test]
-  fn pmd_unsplit_constructor_arms_both_halves() {
+  fn pmd_unsplit_constructor_arms_both_halves_and_keeps_either_role() {
     let (client, server) = agree();
-    check_unsplit(Role::Client, client);
-    check_unsplit(Role::Server, server);
+    assert_unsplit_arms_both_halves_and_keeps_the_role(Role::Client, client);
+    assert_unsplit_arms_both_halves_and_keeps_the_role(Role::Server, server);
   }
 
   #[cfg(all(feature = "permessage-deflate", feature = "unstable-split"))]
   #[test]
-  fn pmd_split_constructor_gives_each_half_its_own_codec() {
+  fn pmd_split_constructor_gives_each_half_its_own_codec_and_keeps_either_role()
+  {
     let (client, server) = agree();
-    check_split(Role::Client, client);
-    check_split(Role::Server, server);
+    assert_split_gives_each_half_its_own_codec_and_keeps_the_role(
+      Role::Client,
+      client,
+    );
+    assert_split_gives_each_half_its_own_codec_and_keeps_the_role(
+      Role::Server,
+      server,
+    );
   }
 
   #[cfg(feature = "permessage-deflate")]
