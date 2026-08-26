@@ -233,8 +233,10 @@ pub(crate) struct ReadHalf {
   // carries no bit of its own and this is what routes it.
   #[cfg(feature = "permessage-deflate")]
   compressed_message: bool,
-  // Every failure of the compressed read path fails this direction for good,
-  // so it is replayed rather than read past.
+  // The two failures this extension itself raises -- an interleaved data start
+  // and a codec error -- end the direction for good and are replayed rather
+  // than read past. Frame errors the parser raises for every socket are not
+  // stored here and stay non-terminal, as they are without this feature.
   #[cfg(feature = "permessage-deflate")]
   failed: Option<ReadFailure>,
 }
@@ -763,10 +765,7 @@ impl ReadHalf {
     };
 
     #[cfg(feature = "permessage-deflate")]
-    let compressed = match self.compressed_fragment(&frame) {
-      Ok(compressed) => compressed,
-      Err(error) => return (Err(error), None),
-    };
+    let compressed = self.compressed_fragment(&frame);
     #[cfg(not(feature = "permessage-deflate"))]
     let compressed = false;
 
@@ -861,6 +860,20 @@ impl ReadHalf {
     if rsv1 && !self.rsv1_is_legal(opcode) {
       return Err(WebSocketError::ReservedBitsNotZero);
     }
+
+    // RFC 6455 section 5.4 forbids interleaving two messages' fragments, and
+    // the base header alone decides it. Refusing before the length and payload
+    // stages keeps the parser from reserving toward `max_message_size` and
+    // awaiting bytes for a frame already known to be invalid, and stops the
+    // size check below answering `FrameTooLarge` in place of this rule.
+    #[cfg(feature = "permessage-deflate")]
+    if self.compressed_message
+      && matches!(opcode, OpCode::Text | OpCode::Binary)
+    {
+      self.failed = Some(ReadFailure::InterleavedStart);
+      return Err(WebSocketError::InvalidFragment);
+    }
+
     let masked = self.buffer[1] & 0b10000000 != 0;
 
     let length_code = self.buffer[1] & 0x7F;
@@ -940,37 +953,26 @@ impl ReadHalf {
   /// Whether this frame's payload is compressed, and the message-mode
   /// bookkeeping that answers it for continuations.
   ///
-  /// `Err` refuses a data start arriving while a compressed message is still
-  /// open, and fails this direction for good: the decoder's history belongs to
-  /// the open message, so there is nothing left to read a restart against.
+  /// Infallible: the one way a frame can be refused for the compressed
+  /// message's sake is an interleaved data start, and the header parser has
+  /// already refused that before the frame exists.
   #[cfg(feature = "permessage-deflate")]
-  fn compressed_fragment(
-    &mut self,
-    frame: &Frame<'_>,
-  ) -> Result<bool, WebSocketError> {
+  fn compressed_fragment(&mut self, frame: &Frame<'_>) -> bool {
     match frame.opcode {
       OpCode::Text | OpCode::Binary => {
-        // RFC 6455 section 5.4 forbids interleaving two messages' fragments.
-        // Only this layer owns the decoder, so the collector's identical
-        // refusal comes too late: the assignment below has already dropped the
-        // mode that says the decoder holds an unfinished message.
-        if self.compressed_message {
-          self.failed = Some(ReadFailure::InterleavedStart);
-          return Err(WebSocketError::InvalidFragment);
-        }
         self.compressed_message = frame.rsv1 && !frame.fin;
-        Ok(frame.rsv1)
+        frame.rsv1
       }
       OpCode::Continuation => {
         let compressed = self.compressed_message;
         if frame.fin {
           self.compressed_message = false;
         }
-        Ok(compressed)
+        compressed
       }
       // A control frame may interleave a fragmented message and is never part
       // of it, so it neither reads nor disturbs the mode.
-      _ => Ok(false),
+      _ => false,
     }
   }
 

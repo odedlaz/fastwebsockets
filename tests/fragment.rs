@@ -164,7 +164,10 @@ async fn a_terminal_read_does_not_wait_on_the_socket() {
   ]);
   peer.write_all(&frames).await.unwrap();
 
-  assert_error(ws.read_frame().await, "Invalid fragment");
+  let refusal = tokio::time::timeout(Duration::from_secs(5), ws.read_frame())
+    .await
+    .expect("the accumulator refuses the second start without waiting for it");
+  assert_error(refusal, "Invalid fragment");
   let later = tokio::time::timeout(Duration::from_secs(5), ws.read_frame())
     .await
     .expect("a terminal read returns without reading a frame");
@@ -191,11 +194,13 @@ async fn a_split_terminal_read_does_not_wait_on_the_socket() {
   ]);
   peer.write_all(&frames).await.unwrap();
 
-  assert_error(
-    ws.read_frame(&mut |_| async { Ok::<(), std::io::Error>(()) })
-      .await,
-    "Invalid fragment",
-  );
+  let refusal = tokio::time::timeout(
+    Duration::from_secs(5),
+    ws.read_frame(&mut |_| async { Ok::<(), std::io::Error>(()) }),
+  )
+  .await
+  .expect("the accumulator refuses the second start without waiting for it");
+  assert_error(refusal, "Invalid fragment");
   let later = tokio::time::timeout(
     Duration::from_secs(5),
     ws.read_frame(&mut |_| async { Ok::<(), std::io::Error>(()) }),

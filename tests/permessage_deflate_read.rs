@@ -212,14 +212,17 @@ async fn assert_compressed_restart_is_terminal(second_fin: bool) {
   peer.write_all(&frames).await.unwrap();
   drop(peer);
 
-  assert_error(ws.read_frame().await, "Invalid fragment");
+  assert_error_variant!(ws.read_frame().await, WebSocketError::InvalidFragment);
   for _ in 0..3 {
     match ws.read_frame().await {
       Ok(frame) => panic!(
         "a queued frame was delivered after a refused message: {:?}",
         String::from_utf8_lossy(&frame.payload)
       ),
-      Err(error) => assert_eq!(format!("{error}"), "Invalid fragment"),
+      Err(error) => assert!(
+        matches!(error, WebSocketError::InvalidFragment),
+        "unexpected error: {error}"
+      ),
     }
   }
 }
@@ -257,7 +260,7 @@ async fn assert_raw_compressed_restart_is_terminal(second_fin: bool) {
   ws.read_frame()
     .await
     .expect("the first fragment decompresses");
-  assert_error(ws.read_frame().await, "Invalid fragment");
+  assert_error_variant!(ws.read_frame().await, WebSocketError::InvalidFragment);
   for _ in 0..3 {
     let read = timeout(Duration::from_secs(10), ws.read_frame())
       .await
@@ -267,7 +270,10 @@ async fn assert_raw_compressed_restart_is_terminal(second_fin: bool) {
         "a queued frame was delivered after a refused restart: {:?}",
         String::from_utf8_lossy(&frame.payload)
       ),
-      Err(error) => assert_eq!(format!("{error}"), "Invalid fragment"),
+      Err(error) => assert!(
+        matches!(error, WebSocketError::InvalidFragment),
+        "unexpected error: {error}"
+      ),
     }
   }
 }
@@ -280,6 +286,208 @@ async fn a_raw_non_final_restart_during_a_compressed_message_is_terminal() {
 #[tokio::test]
 async fn a_raw_final_restart_during_a_compressed_message_is_terminal() {
   assert_raw_compressed_restart_is_terminal(true).await;
+}
+
+/// How much of the restart's header is actually written.
+enum RestartShape {
+  BelowMaximum,
+  AtMaximum,
+  ExtendedLengthWithheld,
+  MaskKeyWithheld,
+}
+
+/// The maximum these rows run under. Below 126 so a whole advertised length
+/// fits the base header, which keeps `AtMaximum` a statement about the size
+/// policy rather than about bytes that never arrived.
+const HEADER_ROW_MAXIMUM: usize = 100;
+
+fn restart_header(fin: bool, rsv1: bool, shape: RestartShape) -> Vec<u8> {
+  let first = (u8::from(fin) << 7) | (u8::from(rsv1) << 6) | BINARY;
+  let second = match shape {
+    RestartShape::BelowMaximum => (HEADER_ROW_MAXIMUM - 1) as u8,
+    RestartShape::AtMaximum => HEADER_ROW_MAXIMUM as u8,
+    // 126 promises two more length bytes, and the mask bit promises four key
+    // bytes. Neither is written, so a guard placed after either read strands.
+    RestartShape::ExtendedLengthWithheld => 126,
+    RestartShape::MaskKeyWithheld => 0b1000_0000 | 1,
+  };
+  vec![first, second]
+}
+
+/// The restart refused from its base header alone, which is the earliest point
+/// RFC 6455 section 5.4 can be applied to it.
+///
+/// The peer is held open and the restart's payload is never written, so a guard
+/// that runs after the length or payload stage cannot answer at all — it waits
+/// for bytes nobody will send. The timeout makes that a failure, not a hang.
+///
+/// The valid frame is queued only after the first read has returned. Queued
+/// earlier it could be consumed by the refusal itself; queued here, delivering
+/// it is something only a read that went back to the stream can do, which is
+/// what separates a replayed cause from a fresh parse.
+async fn assert_restart_header_is_terminal(
+  second_fin: bool,
+  second_rsv1: bool,
+  shape: RestartShape,
+) {
+  let (mut peer, mut ws, mut encoder) = client_to_server();
+  ws.set_max_message_size(HEADER_ROW_MAXIMUM);
+  let compressed = compress(&mut encoder, b"interrupted");
+  let (head, _tail) = compressed.split_at(compressed.len() / 2);
+
+  peer
+    .write_all(&raw_frame(false, true, BINARY, None, head))
+    .await
+    .unwrap();
+  ws.read_frame()
+    .await
+    .expect("the first fragment decompresses");
+
+  peer
+    .write_all(&restart_header(second_fin, second_rsv1, shape))
+    .await
+    .unwrap();
+
+  let refusal = timeout(Duration::from_secs(10), ws.read_frame())
+    .await
+    .expect("the base header decides it, so the read waits for nothing more");
+  assert_error_variant!(refusal, WebSocketError::InvalidFragment);
+
+  peer
+    .write_all(&raw_frame(true, false, BINARY, None, b"after"))
+    .await
+    .unwrap();
+  for _ in 0..3 {
+    let read = timeout(Duration::from_secs(10), ws.read_frame())
+      .await
+      .expect("a terminal direction answers without reading the stream");
+    match read {
+      Ok(frame) => panic!(
+        "a queued frame was delivered after a refused restart: {:?}",
+        String::from_utf8_lossy(&frame.payload)
+      ),
+      Err(error) => assert!(
+        matches!(error, WebSocketError::InvalidFragment),
+        "unexpected error: {error}"
+      ),
+    }
+  }
+}
+
+// Pairwise over FIN shape, RSV1 legality and header shape: every pair of levels
+// appears in some row, which the full 16-row cross product would only repeat.
+#[tokio::test]
+async fn a_non_final_plain_restart_header_below_the_maximum_is_terminal() {
+  assert_restart_header_is_terminal(false, false, RestartShape::BelowMaximum)
+    .await;
+}
+
+#[tokio::test]
+async fn a_non_final_compressed_restart_header_at_the_maximum_is_terminal() {
+  assert_restart_header_is_terminal(false, true, RestartShape::AtMaximum).await;
+}
+
+#[tokio::test]
+async fn a_final_plain_restart_header_at_the_maximum_is_terminal() {
+  assert_restart_header_is_terminal(true, false, RestartShape::AtMaximum).await;
+}
+
+#[tokio::test]
+async fn a_final_compressed_restart_header_below_the_maximum_is_terminal() {
+  assert_restart_header_is_terminal(true, true, RestartShape::BelowMaximum)
+    .await;
+}
+
+#[tokio::test]
+async fn a_non_final_plain_restart_header_without_its_length_is_terminal() {
+  assert_restart_header_is_terminal(
+    false,
+    false,
+    RestartShape::ExtendedLengthWithheld,
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn a_non_final_compressed_restart_header_without_its_mask_is_terminal() {
+  assert_restart_header_is_terminal(false, true, RestartShape::MaskKeyWithheld)
+    .await;
+}
+
+#[tokio::test]
+async fn a_final_plain_restart_header_without_its_mask_is_terminal() {
+  assert_restart_header_is_terminal(true, false, RestartShape::MaskKeyWithheld)
+    .await;
+}
+
+#[tokio::test]
+async fn a_final_compressed_restart_header_without_its_length_is_terminal() {
+  assert_restart_header_is_terminal(
+    true,
+    true,
+    RestartShape::ExtendedLengthWithheld,
+  )
+  .await;
+}
+
+/// Opcode and reserved-bit validation sits above the interleave guard, so an
+/// open compressed message must not convert either into `InvalidFragment`.
+///
+/// Neither error is sticky, and neither needs to be: both are raised before the
+/// base header is consumed, so a later read re-parses the same two buffered
+/// bytes and fails identically. Nothing further is written and the peer stays
+/// open, so a read that went back to the stream would block instead.
+async fn assert_header_error_precedes_the_guard(
+  first_byte: u8,
+  is_expected: fn(&WebSocketError) -> bool,
+) {
+  let (mut peer, mut ws, mut encoder) = client_to_server();
+  let compressed = compress(&mut encoder, b"interrupted");
+  let (head, _tail) = compressed.split_at(compressed.len() / 2);
+
+  peer
+    .write_all(&raw_frame(false, true, BINARY, None, head))
+    .await
+    .unwrap();
+  ws.read_frame()
+    .await
+    .expect("the first fragment decompresses");
+
+  peer.write_all(&[first_byte, 1]).await.unwrap();
+
+  for _ in 0..3 {
+    let read = timeout(Duration::from_secs(10), ws.read_frame())
+      .await
+      .expect(
+        "the base header stays buffered, so a repeat parse reads nothing",
+      );
+    let error = read.err().expect("this row is an error");
+    assert!(is_expected(&error), "unexpected error: {error}");
+  }
+}
+
+#[tokio::test]
+async fn an_invalid_opcode_outranks_the_restart_guard() {
+  assert_header_error_precedes_the_guard(0b1000_1011, |error| {
+    matches!(error, WebSocketError::InvalidValue)
+  })
+  .await;
+}
+
+#[tokio::test]
+async fn rsv2_on_a_restart_outranks_the_restart_guard() {
+  assert_header_error_precedes_the_guard(0b1010_0010, |error| {
+    matches!(error, WebSocketError::ReservedBitsNotZero)
+  })
+  .await;
+}
+
+#[tokio::test]
+async fn rsv3_on_a_restart_outranks_the_restart_guard() {
+  assert_header_error_precedes_the_guard(0b1001_0001, |error| {
+    matches!(error, WebSocketError::ReservedBitsNotZero)
+  })
+  .await;
 }
 
 #[tokio::test]
