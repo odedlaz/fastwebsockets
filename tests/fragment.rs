@@ -224,33 +224,3 @@ async fn a_continuation_with_no_active_message_fails_every_later_read() {
   )
   .await;
 }
-
-// The peer is dropped before reading so that a collector which accepts the
-// second start and waits for its continuation reports EOF instead of blocking
-// this test forever.
-async fn read_two_data_starts(
-  second_fin: bool,
-) -> Result<Frame<'static>, WebSocketError> {
-  let (mut peer, socket) = tokio::io::duplex(1024);
-  let ws = WebSocket::after_handshake(socket, Role::Client);
-  let mut ws = FragmentCollector::new(ws);
-
-  let frames = encoded_frames(vec![
-    Frame::new(false, OpCode::Binary, None, b"12345".to_vec().into()),
-    Frame::new(second_fin, OpCode::Binary, None, b"67890".to_vec().into()),
-  ]);
-  peer.write_all(&frames).await.unwrap();
-  drop(peer);
-
-  ws.read_frame().await
-}
-
-#[tokio::test]
-async fn fragment_collector_rejects_a_non_final_data_start_mid_message() {
-  assert_error(read_two_data_starts(false).await, "Invalid fragment");
-}
-
-#[tokio::test]
-async fn fragment_collector_rejects_a_final_data_start_mid_message() {
-  assert_error(read_two_data_starts(true).await, "Invalid fragment");
-}

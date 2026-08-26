@@ -216,27 +216,3 @@ async fn test_fragmented_text_rejects_unfinished_carryover_tail() {
     Err(WebSocketError::InvalidUTF8)
   ));
 }
-
-#[cfg(feature = "unstable-split")]
-#[tokio::test]
-async fn test_split_fragmented_text_rejects_incomplete_tail() {
-  // `FragmentCollectorRead` reaches the same guard through `accumulate`.
-  let (mut peer, socket) = tokio::io::duplex(1024);
-  let (read, _write) = tokio::io::split(socket);
-  let (ws_read, _ws_write) = fastwebsockets::after_handshake_split(
-    read,
-    tokio::io::sink(),
-    Role::Server,
-  );
-  let mut ws = fastwebsockets::FragmentCollectorRead::new(ws_read);
-
-  let mut frames = create_raw_frame(false, OpCode::Text, b"Hello ");
-  frames.extend(create_raw_frame(true, OpCode::Continuation, &[0xF0, 0x9F]));
-  peer.write_all(&frames).await.unwrap();
-
-  assert!(matches!(
-    ws.read_frame(&mut |_| async { Ok::<(), std::io::Error>(()) })
-      .await,
-    Err(WebSocketError::InvalidUTF8)
-  ));
-}

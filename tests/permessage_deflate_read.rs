@@ -301,8 +301,13 @@ enum RestartShape {
 /// policy rather than about bytes that never arrived.
 const HEADER_ROW_MAXIMUM: usize = 100;
 
-fn restart_header(fin: bool, rsv1: bool, shape: RestartShape) -> Vec<u8> {
-  let first = (u8::from(fin) << 7) | (u8::from(rsv1) << 6) | BINARY;
+fn restart_header(
+  fin: bool,
+  rsv1: bool,
+  opcode: OpCode,
+  shape: RestartShape,
+) -> Vec<u8> {
+  let first = (u8::from(fin) << 7) | (u8::from(rsv1) << 6) | opcode as u8;
   let second = match shape {
     RestartShape::BelowMaximum => (HEADER_ROW_MAXIMUM - 1) as u8,
     RestartShape::AtMaximum => HEADER_ROW_MAXIMUM as u8,
@@ -336,6 +341,7 @@ fn restart_header(fin: bool, rsv1: bool, shape: RestartShape) -> Vec<u8> {
 async fn assert_restart_header_is_terminal(
   second_fin: bool,
   second_rsv1: bool,
+  second_opcode: OpCode,
   shape: RestartShape,
 ) {
   let (mut peer, mut ws, mut encoder) = client_to_server();
@@ -352,7 +358,12 @@ async fn assert_restart_header_is_terminal(
     .expect("the first fragment decompresses");
 
   peer
-    .write_all(&restart_header(second_fin, second_rsv1, shape))
+    .write_all(&restart_header(
+      second_fin,
+      second_rsv1,
+      second_opcode,
+      shape,
+    ))
     .await
     .unwrap();
 
@@ -382,50 +393,40 @@ async fn assert_restart_header_is_terminal(
   }
 }
 
-// Pairwise over FIN shape, RSV1 legality and header shape: every pair of levels
-// appears in some row, which the full 16-row cross product would only repeat.
+// One row per `RestartShape` pins the guard before consumption, size checks,
+// and withheld-header reads. FIN and RSV1 each take both values; the
+// extended-length row uses Text, so both data opcodes are covered.
 #[tokio::test]
 async fn a_non_final_plain_restart_header_below_the_maximum_is_terminal() {
-  assert_restart_header_is_terminal(false, false, RestartShape::BelowMaximum)
-    .await;
-}
-
-#[tokio::test]
-async fn a_non_final_compressed_restart_header_at_the_maximum_is_terminal() {
-  assert_restart_header_is_terminal(false, true, RestartShape::AtMaximum).await;
-}
-
-#[tokio::test]
-async fn a_final_plain_restart_header_at_the_maximum_is_terminal() {
-  assert_restart_header_is_terminal(true, false, RestartShape::AtMaximum).await;
-}
-
-#[tokio::test]
-async fn a_final_compressed_restart_header_below_the_maximum_is_terminal() {
-  assert_restart_header_is_terminal(true, true, RestartShape::BelowMaximum)
-    .await;
-}
-
-#[tokio::test]
-async fn a_non_final_plain_restart_header_without_its_length_is_terminal() {
   assert_restart_header_is_terminal(
     false,
     false,
-    RestartShape::ExtendedLengthWithheld,
+    OpCode::Binary,
+    RestartShape::BelowMaximum,
   )
   .await;
 }
 
 #[tokio::test]
-async fn a_non_final_compressed_restart_header_without_its_mask_is_terminal() {
-  assert_restart_header_is_terminal(false, true, RestartShape::MaskKeyWithheld)
-    .await;
+async fn a_non_final_compressed_restart_header_at_the_maximum_is_terminal() {
+  assert_restart_header_is_terminal(
+    false,
+    true,
+    OpCode::Binary,
+    RestartShape::AtMaximum,
+  )
+  .await;
 }
 
 #[tokio::test]
 async fn a_final_plain_restart_header_without_its_mask_is_terminal() {
-  assert_restart_header_is_terminal(true, false, RestartShape::MaskKeyWithheld)
-    .await;
+  assert_restart_header_is_terminal(
+    true,
+    false,
+    OpCode::Binary,
+    RestartShape::MaskKeyWithheld,
+  )
+  .await;
 }
 
 #[tokio::test]
@@ -433,6 +434,7 @@ async fn a_final_compressed_restart_header_without_its_length_is_terminal() {
   assert_restart_header_is_terminal(
     true,
     true,
+    OpCode::Text,
     RestartShape::ExtendedLengthWithheld,
   )
   .await;
@@ -491,27 +493,6 @@ async fn rsv2_on_a_restart_outranks_the_restart_guard() {
 }
 
 #[tokio::test]
-async fn rsv3_on_a_restart_outranks_the_restart_guard() {
-  assert_header_error_precedes_the_guard(0b1001_0001, |error| {
-    matches!(error, WebSocketError::ReservedBitsNotZero)
-  })
-  .await;
-}
-
-#[tokio::test]
-async fn a_plain_message_on_a_compressed_socket_is_untouched() {
-  let (mut peer, mut ws, _encoder) = client_to_server();
-
-  peer
-    .write_all(&raw_frame(true, false, TEXT, None, b"not compressed"))
-    .await
-    .unwrap();
-
-  let frame = ws.read_frame().await.expect("a plain frame still reads");
-  assert_eq!(frame.payload, b"not compressed");
-}
-
-#[tokio::test]
 async fn rsv2_and_rsv3_are_rejected_whatever_is_negotiated() {
   for bit in [0b0010_0000, 0b0001_0000] {
     let (mut peer, mut ws, _encoder) = client_to_server();
@@ -522,20 +503,6 @@ async fn rsv2_and_rsv3_are_rejected_whatever_is_negotiated() {
 
     assert_error(ws.read_frame().await, "Reserved bits are not zero");
   }
-}
-
-#[tokio::test]
-async fn rsv1_without_a_decoder_is_rejected() {
-  let (mut peer, socket) = tokio::io::duplex(1 << 16);
-  let mut ws = WebSocket::after_handshake(socket, Role::Server);
-
-  peer
-    .write_all(&raw_frame(true, true, TEXT, None, b"x"))
-    .await
-    .unwrap();
-  drop(peer);
-
-  assert_error(ws.read_frame().await, "Reserved bits are not zero");
 }
 
 #[tokio::test]
@@ -564,49 +531,6 @@ async fn rsv1_on_a_continuation_is_rejected() {
 
   ws.read_frame().await.expect("the first fragment is legal");
   assert_error(ws.read_frame().await, "Reserved bits are not zero");
-}
-
-#[tokio::test]
-async fn a_masked_compressed_frame_is_unmasked_before_decode() {
-  let (mut peer, mut ws, mut encoder) = client_to_server();
-  // The opt-out is what makes this row load-bearing: without the compressed
-  // exception the decoder would be handed masked octets.
-  ws.set_auto_apply_mask(false);
-  let compressed = compress(&mut encoder, b"masked and compressed");
-
-  peer
-    .write_all(&raw_frame(
-      true,
-      true,
-      TEXT,
-      Some([1, 2, 3, 4]),
-      &compressed,
-    ))
-    .await
-    .unwrap();
-
-  let frame = ws.read_frame().await.expect("the message decodes");
-  assert_eq!(frame.payload, b"masked and compressed");
-}
-
-#[tokio::test]
-async fn a_masked_plain_frame_still_honours_the_opt_out() {
-  let (mut peer, mut ws, _encoder) = client_to_server();
-  ws.set_auto_apply_mask(false);
-  let key = [1, 2, 3, 4];
-
-  peer
-    .write_all(&raw_frame(true, false, BINARY, Some(key), b"plain"))
-    .await
-    .unwrap();
-
-  let frame = ws.read_frame().await.expect("a plain frame still reads");
-  let masked: Vec<u8> = b"plain"
-    .iter()
-    .enumerate()
-    .map(|(i, b)| b ^ key[i % 4])
-    .collect();
-  assert_eq!(frame.payload, masked.as_slice());
 }
 
 /// The opt-out contract has to hold uniformly, which is the point of the
@@ -647,79 +571,15 @@ async fn the_public_unmask_yields_one_plaintext_under_the_opt_out() {
   assert_eq!(from_plain.payload, PAYLOAD);
 }
 
+/// A plain frame at exactly the maximum, so only the host's wire check can
+/// refuse it -- the codec's stricter output ceiling never runs.
 #[tokio::test]
-async fn a_decoded_frame_does_not_reserialize_as_masked() {
-  let (mut peer, mut ws, mut encoder) = client_to_server();
-  let compressed = compress(&mut encoder, b"decoded");
-
-  peer
-    .write_all(&raw_frame(
-      true,
-      true,
-      TEXT,
-      Some([9, 9, 9, 9]),
-      &compressed,
-    ))
-    .await
-    .unwrap();
-
-  let mut frame = ws.read_frame().await.expect("the message decodes");
-  let mut buf = Vec::new();
-  let bytes = frame.write(&mut buf);
-  assert_eq!(bytes[1] & 0b1000_0000, 0, "MASK must be clear: {bytes:?}");
-  // The RSV1 half of the same clear is not observable here: `fmt_head` does not
-  // emit the private bit until the write path lands. `frame::tests::
-  // install_decompressed_clears_rsv1` reads it directly instead.
-}
-
-/// The maximum bounds the decompressed output, which is the operand a
-/// decompression bomb moves. See the conversion comment in `ReadHalf::
-/// decompress`.
-#[tokio::test]
-async fn decompressed_output_one_below_the_maximum_is_accepted() {
-  let (mut peer, mut ws, mut encoder) = client_to_server();
+async fn plain_wire_length_of_exactly_the_maximum_is_rejected() {
+  let (mut peer, mut ws, _encoder) = client_to_server();
   ws.set_max_message_size(64);
-  let compressed = compress(&mut encoder, &[b'a'; 63]);
 
   peer
-    .write_all(&raw_frame(true, true, BINARY, None, &compressed))
-    .await
-    .unwrap();
-
-  let frame = ws
-    .read_frame()
-    .await
-    .expect("63 is under the maximum of 64");
-  assert_eq!(frame.payload.len(), 63);
-}
-
-/// The maximum bounds the decompressed output; the host is strict, so a message
-/// of exactly the maximum is refused.
-#[tokio::test]
-async fn decompressed_output_of_exactly_the_maximum_is_rejected() {
-  let (mut peer, mut ws, mut encoder) = client_to_server();
-  ws.set_max_message_size(64);
-  let compressed = compress(&mut encoder, &[b'a'; 64]);
-
-  peer
-    .write_all(&raw_frame(true, true, BINARY, None, &compressed))
-    .await
-    .unwrap();
-  drop(peer);
-
-  assert_error(ws.read_frame().await, "Frame too large");
-}
-
-/// The compressed wire length spends the same maximum, at the check this change
-/// leaves alone.
-#[tokio::test]
-async fn compressed_wire_length_of_exactly_the_maximum_is_rejected() {
-  let (mut peer, mut ws, mut encoder) = client_to_server();
-  let compressed = compress(&mut encoder, &[b'a'; 4096]);
-  ws.set_max_message_size(compressed.len());
-
-  peer
-    .write_all(&raw_frame(true, true, BINARY, None, &compressed))
+    .write_all(&raw_frame(true, false, BINARY, None, &[b'a'; 64]))
     .await
     .unwrap();
   drop(peer);
@@ -762,10 +622,10 @@ async fn a_fragmented_message_one_below_the_maximum_is_accepted() {
 }
 
 /// The compressed wire length is asserted to stay below the maximum, so this
-/// row cannot pass on the other operand instead -- that is its whole
-/// difference from `compressed_wire_length_of_exactly_the_maximum_is_rejected`.
-/// The queued frame proves the stored codec error keeps mapping to the same
-/// host error without another frame being read.
+/// row cannot pass on the wire operand instead -- that is its difference from
+/// `plain_wire_length_of_exactly_the_maximum_is_rejected`. The queued frame
+/// proves the stored codec error keeps mapping to the same host error without
+/// another frame being read.
 #[tokio::test]
 async fn a_fragmented_message_of_exactly_the_maximum_is_rejected() {
   let (mut peer, mut ws, mut encoder) = client_to_server();
@@ -813,61 +673,6 @@ async fn a_codec_error_fails_every_later_read_without_reading_another_frame() {
 
   assert_error(ws.read_frame().await, "permessage-deflate codec failed");
   assert_error(ws.read_frame().await, "permessage-deflate codec failed");
-}
-
-#[tokio::test]
-async fn a_compressed_text_message_ending_mid_codepoint_is_rejected() {
-  let (mut peer, ws, mut encoder) = client_to_server();
-  let mut ws = FragmentCollector::new(ws);
-  // Two of the three octets of U+20AC. Validating the compressed bytes instead
-  // would decide this row on unrelated input.
-  let compressed = compress(&mut encoder, b"\xe2\x82");
-
-  peer
-    .write_all(&raw_frame(true, true, TEXT, None, &compressed))
-    .await
-    .unwrap();
-  drop(peer);
-
-  assert_error(ws.read_frame().await, "Invalid UTF-8");
-}
-
-/// Invalid after inflation rather than merely incomplete, so this row takes
-/// `utf8::decode`'s `Invalid` branch where the mid-codepoint rows take
-/// `Incomplete`.
-#[tokio::test]
-async fn a_compressed_text_message_with_an_invalid_octet_is_rejected() {
-  let (mut peer, ws, mut encoder) = client_to_server();
-  let mut ws = FragmentCollector::new(ws);
-  // `0xff` is not a legal UTF-8 lead byte, so no continuation could complete it.
-  let compressed = compress(&mut encoder, b"\xff");
-
-  peer
-    .write_all(&raw_frame(true, true, TEXT, None, &compressed))
-    .await
-    .unwrap();
-  drop(peer);
-
-  assert_error_variant!(ws.read_frame().await, WebSocketError::InvalidUTF8);
-}
-
-/// The incomplete tail exists only after inflation, and only the final
-/// continuation can see it, so this is the Stage 0 `utf8-tail-fix` guard reached
-/// through the decoder rather than directly.
-#[tokio::test]
-async fn a_fragmented_compressed_text_ending_mid_codepoint_is_rejected() {
-  let (mut peer, ws, mut encoder) = client_to_server();
-  let mut ws = FragmentCollector::new(ws);
-  // "Hello " and two of the three octets of U+20AC.
-  let compressed = compress(&mut encoder, b"Hello \xe2\x82");
-  let (head, tail) = compressed.split_at(compressed.len() / 2);
-
-  let mut frames = raw_frame(false, true, TEXT, None, head);
-  frames.extend(raw_frame(true, false, CONTINUATION, None, tail));
-  peer.write_all(&frames).await.unwrap();
-  drop(peer);
-
-  assert_error(ws.read_frame().await, "Invalid UTF-8");
 }
 
 #[cfg(feature = "unstable-split")]

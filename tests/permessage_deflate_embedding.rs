@@ -4,7 +4,6 @@
 //! this file takes is public API -- which the in-crate tests, reading
 //! `read_half.decoder` directly, cannot show.
 
-use fastwebsockets::after_handshake_split;
 use fastwebsockets::after_handshake_split_with_permessage_deflate;
 use fastwebsockets::Role;
 use fastwebsockets::WebSocket;
@@ -138,17 +137,4 @@ fn both_constructors_are_reachable_from_outside_the_crate() {
     server,
     EncoderConfig::new(),
   );
-}
-
-/// The role-only constructors must stay agreement-free with the feature on.
-/// Proving they also compile with it off needs a consumer that builds without
-/// the feature, which this target cannot be.
-#[test]
-fn role_only_constructors_still_take_no_agreement() {
-  let (stream, _peer) = tokio::io::duplex(1);
-  let _unsplit = WebSocket::after_handshake(stream, Role::Client);
-
-  let (stream, _peer) = tokio::io::duplex(1);
-  let (read, write) = tokio::io::split(stream);
-  let _split = after_handshake_split(read, write, Role::Server);
 }

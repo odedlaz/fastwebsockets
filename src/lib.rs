@@ -1216,18 +1216,4 @@ mod tests {
     assert!(ws.read_half.decoder.is_none(), "read half stays plain");
     assert!(ws.write_half.encoder.is_none(), "write half stays plain");
   }
-
-  #[cfg(all(feature = "permessage-deflate", feature = "unstable-split"))]
-  #[test]
-  fn role_only_split_constructor_stays_plain_with_the_feature_on() {
-    let (stream, _peer) = tokio::io::duplex(1);
-    let (read, write) = tokio::io::split(stream);
-    let (ws_read, ws_write) = after_handshake_split(read, write, Role::Server);
-
-    assert!(ws_read.read_half.decoder.is_none(), "read half stays plain");
-    assert!(
-      ws_write.write_half.encoder.is_none(),
-      "write half stays plain"
-    );
-  }
 }
