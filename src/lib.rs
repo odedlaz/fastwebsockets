@@ -233,31 +233,18 @@ pub(crate) struct ReadHalf {
   // carries no bit of its own and this is what routes it.
   #[cfg(feature = "permessage-deflate")]
   compressed_message: bool,
-  // The two failures this extension itself raises -- an interleaved data start
-  // and a codec error -- end the direction for good and are replayed rather
-  // than read past. Frame errors the parser raises for every socket are not
-  // stored here and stay non-terminal, as they are without this feature.
+  // A codec error is the one failure worth storing: it is raised after the base
+  // header is consumed, so nothing is left to re-parse and a later read would
+  // go to the stream for the next message. A failure raised before that
+  // consumption needs no storage -- the interleave guard leaves its two header
+  // bytes buffered, so every later read re-parses them and refuses identically.
+  // Parser errors raised for every socket stay non-terminal, as without this
+  // feature.
+  //
+  // Kept as the codec's own error rather than the `WebSocketError` it maps to:
+  // a replayed cause must be `Copy`, and `WebSocketError` is not.
   #[cfg(feature = "permessage-deflate")]
-  failed: Option<ReadFailure>,
-}
-
-/// Why the compressed read path failed. `WebSocketError` is not `Copy`, so the
-/// cause is kept in the shape a later read can turn back into the same error.
-#[cfg(feature = "permessage-deflate")]
-#[derive(Copy, Clone)]
-enum ReadFailure {
-  Codec(CodecError),
-  InterleavedStart,
-}
-
-#[cfg(feature = "permessage-deflate")]
-impl ReadFailure {
-  fn replay(self) -> WebSocketError {
-    match self {
-      Self::Codec(error) => codec_error(error),
-      Self::InterleavedStart => WebSocketError::InvalidFragment,
-    }
-  }
+  failed: Option<CodecError>,
 }
 
 #[cfg(feature = "unstable-split")]
@@ -755,8 +742,8 @@ impl ReadHalf {
     S: AsyncRead + Unpin,
   {
     #[cfg(feature = "permessage-deflate")]
-    if let Some(failure) = self.failed {
-      return (Err(failure.replay()), None);
+    if let Some(error) = self.failed {
+      return (Err(codec_error(error)), None);
     }
 
     let mut frame = match self.parse_frame_header(stream).await {
@@ -866,11 +853,15 @@ impl ReadHalf {
     // stages keeps the parser from reserving toward `max_message_size` and
     // awaiting bytes for a frame already known to be invalid, and stops the
     // size check below answering `FrameTooLarge` in place of this rule.
+    //
+    // Returning here leaves the two header bytes buffered, which is what makes
+    // the refusal stick without storing anything: every later read re-parses
+    // them and refuses identically, reading no input. Consuming before
+    // refusing, here or below `advance(2)`, would break that.
     #[cfg(feature = "permessage-deflate")]
     if self.compressed_message
       && matches!(opcode, OpCode::Text | OpCode::Binary)
     {
-      self.failed = Some(ReadFailure::InterleavedStart);
       return Err(WebSocketError::InvalidFragment);
     }
 
@@ -953,9 +944,9 @@ impl ReadHalf {
   /// Whether this frame's payload is compressed, and the message-mode
   /// bookkeeping that answers it for continuations.
   ///
-  /// Infallible: the one way a frame can be refused for the compressed
-  /// message's sake is an interleaved data start, and the header parser has
-  /// already refused that before the frame exists.
+  /// Infallible: it reads and updates the message mode and nothing else. The
+  /// refusals this path owns are raised elsewhere -- the interleave guard in
+  /// the header parser, before the frame exists, and the codec in `decompress`.
   #[cfg(feature = "permessage-deflate")]
   fn compressed_fragment(&mut self, frame: &Frame<'_>) -> bool {
     match frame.opcode {
@@ -1007,7 +998,7 @@ impl ReadHalf {
         Ok(())
       }
       Err(error) => {
-        self.failed = Some(ReadFailure::Codec(error));
+        self.failed = Some(error);
         Err(codec_error(error))
       }
     }

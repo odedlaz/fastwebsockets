@@ -321,10 +321,18 @@ fn restart_header(fin: bool, rsv1: bool, shape: RestartShape) -> Vec<u8> {
 /// that runs after the length or payload stage cannot answer at all — it waits
 /// for bytes nobody will send. The timeout makes that a failure, not a hang.
 ///
-/// The valid frame is queued only after the first read has returned. Queued
-/// earlier it could be consumed by the refusal itself; queued here, delivering
-/// it is something only a read that went back to the stream can do, which is
-/// what separates a replayed cause from a fresh parse.
+/// The valid frame is queued only after the first read has returned: queued
+/// earlier, the refusal itself could consume it. It gives "without touching
+/// the stream" an observable consequence -- this restart's payload is never
+/// written, so a read that advanced past the retained header finds bytes that
+/// are not a frame, and answers the wrong error or blocks. The loop refuses
+/// both. Its delivery arm is unreachable for that reason and stays defensive;
+/// `assert_raw_compressed_restart_is_terminal` writes whole frames and is
+/// where it can fire.
+///
+/// Neither arm says which mechanism repeated the refusal. A re-parse of the
+/// retained header and a stored cause are identical from out here, and only
+/// the first exists.
 async fn assert_restart_header_is_terminal(
   second_fin: bool,
   second_rsv1: bool,
