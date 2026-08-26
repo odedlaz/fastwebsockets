@@ -103,6 +103,7 @@ impl<'f, S> FragmentCollector<S> {
   where
     S: AsyncRead + AsyncWrite + Unpin,
   {
+    self.fragments.ensure_live()?;
     loop {
       let (res, obligated_send) =
         self.read_half.read_frame_inner(&mut self.stream).await;
@@ -184,6 +185,7 @@ impl<'f, S> FragmentCollectorRead<S> {
     E: Into<Box<dyn std::error::Error + Send + Sync + 'static>>,
     R: Future<Output = Result<(), E>>,
   {
+    self.fragments.ensure_live()?;
     loop {
       let (res, obligated_send) =
         self.read_half.read_frame_inner(&mut self.stream).await;
@@ -208,6 +210,10 @@ impl<'f, S> FragmentCollectorRead<S> {
 struct Fragments {
   fragments: Option<Fragment>,
   opcode: OpCode,
+  /// Set by the first error and never cleared. No error path clears
+  /// `fragments`, so without this a refused message stays live and a later
+  /// continuation completes the message the library has just rejected.
+  terminal: bool,
 }
 
 impl Fragments {
@@ -215,7 +221,22 @@ impl Fragments {
     Self {
       fragments: None,
       opcode: OpCode::Close,
+      terminal: false,
     }
+  }
+
+  /// `Err` once an earlier frame has failed the connection, so a caller returns
+  /// before touching the socket: RFC 6455 section 7.1.7 forbids processing
+  /// further data from a peer after a failure.
+  ///
+  /// One collector read now reports `ConnectionClosed` for two conditions,
+  /// this one and our own close still receiving data. Both mean stop, so they
+  /// share the variant deliberately.
+  fn ensure_live(&self) -> Result<(), WebSocketError> {
+    if self.terminal {
+      return Err(WebSocketError::ConnectionClosed);
+    }
+    Ok(())
   }
 
   pub fn accumulate<'f>(
@@ -223,12 +244,27 @@ impl Fragments {
     frame: Frame<'f>,
     max_message_size: usize,
   ) -> Result<Option<Frame<'f>>, WebSocketError> {
+    self.ensure_live()?;
+    let result = self.transition(frame, max_message_size);
+    if result.is_err() {
+      self.terminal = true;
+    }
+    result
+  }
+
+  fn transition<'f>(
+    &mut self,
+    frame: Frame<'f>,
+    max_message_size: usize,
+  ) -> Result<Option<Frame<'f>>, WebSocketError> {
     match frame.opcode {
       OpCode::Text | OpCode::Binary => {
+        // RFC 6455 section 5.4 forbids interleaving the fragments of two
+        // messages, so a data start of either FIN shape is terminal here.
+        if self.fragments.is_some() {
+          return Err(WebSocketError::InvalidFragment);
+        }
         if frame.fin {
-          if self.fragments.is_some() {
-            return Err(WebSocketError::InvalidFragment);
-          }
           // Validate UTF-8 for unfragmented text messages
           if frame.opcode == OpCode::Text {
             match utf8::decode(&frame.payload) {
@@ -359,5 +395,44 @@ impl Fragments {
     }
 
     Ok(None)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn data_start(fin: bool) -> Frame<'static> {
+    Frame::new(fin, OpCode::Binary, None, b"x".to_vec().into())
+  }
+
+  /// Both collectors return before reaching `accumulate` a second time, so the
+  /// guard inside it has no observer on the public path. It is the contract
+  /// `Fragments` keeps whoever calls it, so it gets a row of its own.
+  #[test]
+  fn accumulate_refuses_every_frame_after_an_error() {
+    let mut fragments = Fragments::new();
+    assert!(fragments.accumulate(data_start(false), 64).is_ok());
+
+    let refused = fragments
+      .accumulate(data_start(false), 64)
+      .err()
+      .expect("a data start mid-message is refused");
+    assert!(
+      matches!(refused, WebSocketError::InvalidFragment),
+      "got {refused:?}"
+    );
+
+    let later = fragments
+      .accumulate(
+        Frame::new(true, OpCode::Continuation, None, b"y".to_vec().into()),
+        64,
+      )
+      .err()
+      .expect("the accumulator is done");
+    assert!(
+      matches!(later, WebSocketError::ConnectionClosed),
+      "got {later:?}"
+    );
   }
 }
