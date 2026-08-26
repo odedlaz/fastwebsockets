@@ -870,6 +870,7 @@ async fn a_fragmented_compressed_text_ending_mid_codepoint_is_rejected() {
   assert_error(ws.read_frame().await, "Invalid UTF-8");
 }
 
+#[cfg(feature = "unstable-split")]
 #[tokio::test]
 async fn a_compressed_message_reaches_a_split_read_half() {
   let (client, server) = agree();
