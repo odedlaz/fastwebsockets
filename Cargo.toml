@@ -112,6 +112,11 @@ name = "permessage_deflate_embedding"
 path = "tests/permessage_deflate_embedding.rs"
 required-features = ["permessage-deflate", "unstable-split"]
 
+[[test]]
+name = "permessage_deflate_read"
+path = "tests/permessage_deflate_read.rs"
+required-features = ["permessage-deflate", "unstable-split"]
+
 [[bench]]
 name = "unmask"
 harness = false

@@ -136,6 +136,12 @@ pub struct Frame<'f> {
   mask: Option<[u8; 4]>,
   /// The payload of the frame.
   pub payload: Payload<'f>,
+  /// Whether this frame arrived carrying RSV1, which a negotiated
+  /// permessage-deflate reads as "this message is compressed". Cleared once the
+  /// read path has decompressed the payload, so a frame the caller can see
+  /// never claims compression that has not been undone.
+  #[cfg(feature = "permessage-deflate")]
+  pub(crate) rsv1: bool,
 }
 
 const MAX_HEAD_SIZE: usize = 16;
@@ -153,6 +159,8 @@ impl<'f> Frame<'f> {
       opcode,
       mask,
       payload,
+      #[cfg(feature = "permessage-deflate")]
+      rsv1: false,
     }
   }
 
@@ -162,24 +170,14 @@ impl<'f> Frame<'f> {
   ///
   /// This method does not check if the payload is valid UTF-8.
   pub fn text(payload: Payload<'f>) -> Self {
-    Self {
-      fin: true,
-      opcode: OpCode::Text,
-      mask: None,
-      payload,
-    }
+    Self::new(true, OpCode::Text, None, payload)
   }
 
   /// Create a new WebSocket binary `Frame`.
   ///
   /// This is a convenience method for `Frame::new(true, OpCode::Binary, None, payload)`.
   pub fn binary(payload: Payload<'f>) -> Self {
-    Self {
-      fin: true,
-      opcode: OpCode::Binary,
-      mask: None,
-      payload,
-    }
+    Self::new(true, OpCode::Binary, None, payload)
   }
 
   /// Create a new WebSocket close `Frame`.
@@ -192,12 +190,7 @@ impl<'f> Frame<'f> {
     payload.extend_from_slice(&code.to_be_bytes());
     payload.extend_from_slice(reason);
 
-    Self {
-      fin: true,
-      opcode: OpCode::Close,
-      mask: None,
-      payload: payload.into(),
-    }
+    Self::new(true, OpCode::Close, None, payload.into())
   }
 
   /// Create a new WebSocket close `Frame` with a raw payload.
@@ -206,36 +199,21 @@ impl<'f> Frame<'f> {
   ///
   /// This method does not check if `payload` is valid Close frame payload.
   pub fn close_raw(payload: Payload<'f>) -> Self {
-    Self {
-      fin: true,
-      opcode: OpCode::Close,
-      mask: None,
-      payload,
-    }
+    Self::new(true, OpCode::Close, None, payload)
   }
 
   /// Create a new WebSocket pong `Frame`.
   ///
   /// This is a convenience method for `Frame::new(true, OpCode::Pong, None, payload)`.
   pub fn pong(payload: Payload<'f>) -> Self {
-    Self {
-      fin: true,
-      opcode: OpCode::Pong,
-      mask: None,
-      payload,
-    }
+    Self::new(true, OpCode::Pong, None, payload)
   }
 
   /// Create a new WebSocket ping `Frame`.
   ///
   /// This is a convenience method for `Frame::new(true, OpCode::Ping, None, payload)`.
   pub fn ping(payload: Payload<'f>) -> Self {
-    Self {
-      fin: true,
-      opcode: OpCode::Ping,
-      mask: None,
-      payload,
-    }
+    Self::new(true, OpCode::Ping, None, payload)
   }
 
   /// Checks if the frame payload is valid UTF-8.
@@ -264,6 +242,27 @@ impl<'f> Frame<'f> {
     if let Some(mask) = self.mask {
       crate::mask::unmask(self.payload.to_mut(), mask);
     }
+  }
+
+  /// Taken by value so the parser's single construction site does not need a
+  /// `mut` binding that only exists when the feature is on.
+  #[cfg(feature = "permessage-deflate")]
+  pub(crate) fn with_rsv1(mut self, rsv1: bool) -> Self {
+    self.rsv1 = rsv1;
+    self
+  }
+
+  /// The key and RSV1 go with the payload they described. Keeping the key would
+  /// let `unmask` XOR the plaintext back to ciphertext, or `fmt_head`
+  /// reserialize a decoded frame as still masked. RSV1 has no emitter to
+  /// mislead yet; clearing it keeps the invariant that a frame's flags describe
+  /// the payload it is currently carrying, which is what the write path will
+  /// serialize from.
+  #[cfg(feature = "permessage-deflate")]
+  pub(crate) fn install_decompressed(&mut self, payload: Vec<u8>) {
+    self.payload = Payload::Owned(payload);
+    self.mask = None;
+    self.rsv1 = false;
   }
 
   /// Formats the frame header into the head buffer. Returns the size of the length field.
@@ -364,4 +363,28 @@ repr_u8! {
 #[inline]
 pub fn is_control(opcode: OpCode) -> bool {
   matches!(opcode, OpCode::Close | OpCode::Ping | OpCode::Pong)
+}
+
+#[cfg(all(test, feature = "permessage-deflate"))]
+mod tests {
+  use super::*;
+
+  /// `fmt_head` does not emit RSV1 until the write path lands, so the clear in
+  /// `install_decompressed` has no wire observer yet. Reading the private bit
+  /// keeps the decoded-frame invariant guarded until Stage 3 can assert it on
+  /// the wire.
+  #[test]
+  fn install_decompressed_clears_rsv1() {
+    let mut frame =
+      Frame::binary(b"compressed".to_vec().into()).with_rsv1(true);
+    assert!(
+      frame.rsv1,
+      "the row starts from a frame claiming compression"
+    );
+
+    frame.install_decompressed(b"plain".to_vec());
+
+    assert!(!frame.rsv1);
+    assert_eq!(frame.payload, b"plain");
+  }
 }

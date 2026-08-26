@@ -57,7 +57,9 @@ let incoming = ws.read_frame().await?;
 assert!(incoming.fin);
 ```
 
-> permessage-deflate is not supported yet.
+> permessage-deflate is not supported yet. Supported means both directions:
+> incoming compressed messages are already decompressed, and this flips when
+> the write path compresses outgoing ones.
 
 **HTTP Upgrade**
 

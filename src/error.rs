@@ -44,4 +44,12 @@ pub enum WebSocketError {
   #[cfg(feature = "unstable-split")]
   #[error("Failed to send frame")]
   SendError(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
+  /// A negotiated permessage-deflate codec failed.
+  ///
+  /// Deliberately not a `#[from]` conversion: a message that decompressed past
+  /// the configured maximum is the existing `FrameTooLarge` condition, and an
+  /// automatic `?` conversion here would route it to this variant instead.
+  #[cfg(feature = "permessage-deflate")]
+  #[error("permessage-deflate codec failed")]
+  Compression(#[source] permessage_deflate::CodecError),
 }
