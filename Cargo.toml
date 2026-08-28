@@ -53,6 +53,11 @@ sha1 = { version = "0.10.5", optional = true }
 # Transitional pin to the pushed ws-pmd commit, so the gate resolves one exact
 # tree instead of whatever the default branch holds. Drop `git`/`rev` and keep
 # `version` once ws-pmd 0.1.0 is on crates.io.
+#
+# Moving this rev re-opens a claim that lives outside this file: the `map_err` at
+# `compress.rs:252` cannot fire, because at this rev `begin_streaming_message`
+# fails only on a compressor already lent out, which the flag tested before it
+# rules out. Re-check that if the encoder's error surface changes.
 ws-pmd = { version = "0.1.0", git = "https://github.com/odedlaz/ws-pmd-rs.git", rev = "edb2364f727736928c6730fd259e1b6d63c7a451", optional = true }
 utf-8 = "0.7.5"
 rand = "0.9.3"
@@ -139,7 +144,10 @@ required-features = ["permessage-deflate"]
 [[test]]
 name = "permessage_deflate_write"
 path = "tests/permessage_deflate_write.rs"
-required-features = ["permessage-deflate", "unstable-split"]
+# Only the extension: the split-half rows inside are `cfg`-gated, so requiring
+# `unstable-split` here would refuse to build a single unsplit writer row under
+# the minimal feature set.
+required-features = ["permessage-deflate"]
 
 [[bench]]
 name = "unmask"

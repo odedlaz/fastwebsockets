@@ -17,6 +17,7 @@ use fastwebsockets::OpCode;
 use fastwebsockets::Role;
 use fastwebsockets::WebSocket;
 use fastwebsockets::WebSocketError;
+#[cfg(feature = "unstable-split")]
 use fastwebsockets::WebSocketWrite;
 use flate2::Decompress;
 use flate2::FlushDecompress;
@@ -326,6 +327,17 @@ struct Sink {
   writev_touches: usize,
 }
 
+/// What the transport does once its budget is spent. Shared, because writing,
+/// writing vectored and flushing can each be the call that finds it empty.
+fn spent<T>(after: After) -> Poll<Result<T, io::Error>> {
+  match after {
+    After::Stall => Poll::Pending,
+    After::Fail => {
+      Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink")))
+    }
+  }
+}
+
 /// A transport that accepts `budget` octets and then stalls or fails.
 ///
 /// Cloneable because the rows need to read the log while the connection still
@@ -353,6 +365,18 @@ impl Controlled {
       .lock()
       .expect("no row panics while holding it")
       .touches
+  }
+
+  /// Spend whatever is left, so the *next* transport call is the one that finds
+  /// the budget empty. A row that wants to fail one specific call cannot get
+  /// there by choosing a budget: that would mean predicting a compressed frame's
+  /// length.
+  fn exhaust(&self) {
+    self
+      .sink
+      .lock()
+      .expect("no row panics while holding it")
+      .budget = 0;
   }
 
   fn writev_touches(&self) -> usize {
@@ -383,12 +407,7 @@ impl AsyncWrite for Controlled {
     let mut sink = self.sink.lock().expect("no row panics while holding it");
     sink.touches += 1;
     if sink.budget == 0 {
-      return match after {
-        After::Stall => Poll::Pending,
-        After::Fail => {
-          Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink")))
-        }
-      };
+      return spent(after);
     }
     let take = buf.len().min(sink.budget);
     sink.written.extend_from_slice(&buf[..take]);
@@ -406,12 +425,7 @@ impl AsyncWrite for Controlled {
     sink.touches += 1;
     sink.writev_touches += 1;
     if sink.budget == 0 {
-      return match after {
-        After::Stall => Poll::Pending,
-        After::Fail => {
-          Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink")))
-        }
-      };
+      return spent(after);
     }
     let mut wrote = 0;
     for buf in bufs {
@@ -426,8 +440,10 @@ impl AsyncWrite for Controlled {
     Poll::Ready(Ok(wrote))
   }
 
-  /// Both slices are spent, so the serializer's two-iovec loop is answered the
-  /// way a real vectored transport answers it.
+  /// The method above reads past the first slice when the budget allows, which
+  /// is what a real vectored transport may do. It is not what any row here
+  /// measures -- `write_vectored` calls `poll_write_vectored` without consulting
+  /// this -- so nothing pins the hint either way.
   fn is_write_vectored(&self) -> bool {
     true
   }
@@ -436,11 +452,12 @@ impl AsyncWrite for Controlled {
     self: Pin<&mut Self>,
     _cx: &mut Context<'_>,
   ) -> Poll<Result<(), io::Error>> {
-    self
-      .sink
-      .lock()
-      .expect("no row panics while holding it")
-      .touches += 1;
+    let after = self.after;
+    let mut sink = self.sink.lock().expect("no row panics while holding it");
+    sink.touches += 1;
+    if sink.budget == 0 {
+      return spent(after);
+    }
     Poll::Ready(Ok(()))
   }
 
@@ -592,6 +609,39 @@ async fn an_empty_non_final_fragment_is_still_a_frame() {
   assert_eq!(once(&message_payload(&wire)), b"beforeafter");
 }
 
+/// `gate-wire-shape`: the empty final fragment of a *fragmented* message. The
+/// other empty-final row is a fresh message that is empty, which never reaches
+/// the Continuation path, so nothing proved a final empty Continuation frame
+/// survives -- or that it still restores the writer.
+#[tokio::test]
+async fn an_empty_final_fragment_ends_a_fragmented_message() {
+  let (mut peer, mut ws) = socket(Role::Server);
+
+  ws.begin_compressed_message(OpCode::Binary)
+    .expect("the extension is negotiated")
+    .write_non_final_fragment(b"the whole payload")
+    .await
+    .expect("the socket accepts it")
+    .write_final_fragment(b"")
+    .await
+    .expect("the socket accepts it");
+
+  let wire = frames(&captured(&mut peer).await);
+  assert_eq!(
+    wire
+      .iter()
+      .map(|frame| (frame.fin, frame.rsv1, frame.opcode))
+      .collect::<Vec<_>>(),
+    vec![(false, true, BINARY), (true, false, CONTINUATION)],
+    "the empty fragment is the frame that carries FIN"
+  );
+  assert_eq!(once(&message_payload(&wire)), b"the whole payload");
+
+  ws.write_frame(Frame::binary(b"plain".to_vec().into()))
+    .await
+    .expect("an empty final fragment restores the ordinary routes");
+}
+
 #[tokio::test]
 async fn an_empty_message_is_the_rfc_single_octet() {
   let (mut peer, mut ws) = socket(Role::Server);
@@ -613,16 +663,25 @@ async fn an_empty_message_is_the_rfc_single_octet() {
 
 // --------------------------------------------------------- gate-public-consumer
 
-#[tokio::test]
-async fn every_public_write_surface_streams_the_same_message() {
+/// One message, written through each public surface. `fragmented` picks the
+/// shape, because a final-only message never enters the Continuation path and
+/// comparing the surfaces on one shape says nothing about the other.
+async fn every_public_write_surface_streams(fragmented: bool) {
   let unsplit = {
     let (mut peer, mut ws) = socket(Role::Server);
-    ws.begin_compressed_message(OpCode::Text)
-      .expect("the extension is negotiated")
-      .write_non_final_fragment(b"shared ")
-      .await
-      .expect("the socket accepts it")
-      .write_final_fragment(b"payload")
+    let writer = ws
+      .begin_compressed_message(OpCode::Text)
+      .expect("the extension is negotiated");
+    let writer = if fragmented {
+      writer
+        .write_non_final_fragment(b"shared ")
+        .await
+        .expect("the socket accepts it")
+    } else {
+      writer
+    };
+    writer
+      .write_final_fragment(tail(fragmented))
       .await
       .expect("the socket accepts it");
     captured(&mut peer).await
@@ -631,35 +690,19 @@ async fn every_public_write_surface_streams_the_same_message() {
   let collector = {
     let (mut peer, ws) = socket(Role::Server);
     let mut ws = FragmentCollector::new(ws);
-    ws.begin_compressed_message(OpCode::Text)
-      .expect("the extension is negotiated")
-      .write_non_final_fragment(b"shared ")
-      .await
-      .expect("the socket accepts it")
-      .write_final_fragment(b"payload")
-      .await
-      .expect("the socket accepts it");
-    captured(&mut peer).await
-  };
-
-  let split = {
-    let (_client, server) = agree();
-    let (mut peer, stream) = tokio::io::duplex(1 << 16);
-    let (_read, mut write): (_, WebSocketWrite<DuplexStream>) =
-      fastwebsockets::after_handshake_split_with_permessage_deflate(
-        tokio::io::empty(),
-        stream,
-        Role::Server,
-        server,
-        EncoderConfig::new(),
-      );
-    write
+    let writer = ws
       .begin_compressed_message(OpCode::Text)
-      .expect("the extension is negotiated")
-      .write_non_final_fragment(b"shared ")
-      .await
-      .expect("the socket accepts it")
-      .write_final_fragment(b"payload")
+      .expect("the extension is negotiated");
+    let writer = if fragmented {
+      writer
+        .write_non_final_fragment(b"shared ")
+        .await
+        .expect("the socket accepts it")
+    } else {
+      writer
+    };
+    writer
+      .write_final_fragment(tail(fragmented))
       .await
       .expect("the socket accepts it");
     captured(&mut peer).await
@@ -669,31 +712,132 @@ async fn every_public_write_surface_streams_the_same_message() {
     unsplit, collector,
     "the collector delegates to the same writer"
   );
-  assert_eq!(unsplit, split, "so does the split half");
+
+  #[cfg(feature = "unstable-split")]
+  {
+    let split = {
+      let (_client, server) = agree();
+      let (mut peer, stream) = tokio::io::duplex(1 << 16);
+      let (_read, mut write): (_, WebSocketWrite<DuplexStream>) =
+        fastwebsockets::after_handshake_split_with_permessage_deflate(
+          tokio::io::empty(),
+          stream,
+          Role::Server,
+          server,
+          EncoderConfig::new(),
+        );
+      let writer = write
+        .begin_compressed_message(OpCode::Text)
+        .expect("the extension is negotiated");
+      let writer = if fragmented {
+        writer
+          .write_non_final_fragment(b"shared ")
+          .await
+          .expect("the socket accepts it")
+      } else {
+        writer
+      };
+      writer
+        .write_final_fragment(tail(fragmented))
+        .await
+        .expect("the socket accepts it");
+      captured(&mut peer).await
+    };
+    assert_eq!(unsplit, split, "so does the split half");
+  }
+
   assert_eq!(once(&message_payload(&frames(&unsplit))), b"shared payload");
+}
+
+/// The bytes the last fragment carries, so both shapes spell one message.
+fn tail(fragmented: bool) -> &'static [u8] {
+  if fragmented {
+    b"payload"
+  } else {
+    b"shared payload"
+  }
+}
+
+#[tokio::test]
+async fn every_public_write_surface_streams_a_fragmented_message() {
+  every_public_write_surface_streams(true).await;
+}
+
+#[tokio::test]
+async fn every_public_write_surface_streams_a_final_only_message() {
+  every_public_write_surface_streams(false).await;
 }
 
 // ---------------------------------------------------------------- gate-context
 
-#[tokio::test]
-async fn takeover_carries_history_into_the_next_message() {
-  let (mut peer, mut ws) = socket(Role::Server);
+/// `gate-context`: the writer's own history contract across takeover, role and
+/// message shape -- all three axes the gate names, because none of them is
+/// implied by the others.
+///
+/// Which config knob governs depends on which side writes, so the row reads the
+/// negotiated result back and fails if the handshake did not give this side the
+/// setting the cell is about. Choosing the wrong knob would otherwise measure a
+/// neighbouring cell twice and report the matrix full.
+async fn context_cell(role: Role, takeover: bool, fragmented: bool) {
+  let (client_config, server_config) = match (takeover, role) {
+    (true, _) => (ClientConfig::new(), ServerConfig::new()),
+    (false, Role::Client) => (
+      ClientConfig::new().client_no_context_takeover(true),
+      ServerConfig::new(),
+    ),
+    (false, Role::Server) => (
+      ClientConfig::new(),
+      ServerConfig::new().server_no_context_takeover(true),
+    ),
+  };
+  let (client, server) = agree_with(client_config, server_config);
+  let negotiated = match role {
+    Role::Client => client,
+    Role::Server => server,
+  };
+  assert_eq!(
+    !negotiated.local_no_context_takeover(),
+    takeover,
+    "the handshake gave the writing side the history setting this cell is about"
+  );
+
+  let (mut peer, stream) = tokio::io::duplex(1 << 16);
+  let mut ws = WebSocket::after_handshake_with_permessage_deflate(
+    stream,
+    role,
+    negotiated,
+    EncoderConfig::new(),
+  );
   let payload =
     b"a sentence that repeats itself, a sentence that repeats itself";
 
   for _ in 0..2 {
-    ws.begin_compressed_message(OpCode::Binary)
-      .expect("the extension is negotiated")
-      .write_non_final_fragment(&payload[..20])
-      .await
-      .expect("the socket accepts it")
-      .write_final_fragment(&payload[20..])
+    let writer = ws
+      .begin_compressed_message(OpCode::Binary)
+      .expect("the extension is negotiated");
+    let writer = if fragmented {
+      writer
+        .write_non_final_fragment(&payload[..20])
+        .await
+        .expect("the socket accepts it")
+    } else {
+      writer
+    };
+    let tail: &[u8] = if fragmented { &payload[20..] } else { payload };
+    writer
+      .write_final_fragment(tail)
       .await
       .expect("the socket accepts it");
   }
 
   let wire = frames(&captured(&mut peer).await);
-  let (first, second) = wire.split_at(2);
+  let per_message = if fragmented { 2 } else { 1 };
+  assert_eq!(
+    wire.len(),
+    per_message * 2,
+    "two messages, whatever the shape"
+  );
+  let (first, second) = wire.split_at(per_message);
   let first = message_payload(first);
   let second = message_payload(second);
 
@@ -702,53 +846,60 @@ async fn takeover_carries_history_into_the_next_message() {
   assert_eq!(
     holding.accept(&second).expect("valid"),
     payload,
-    "the second message decodes for a peer that saw the first"
+    "a peer that saw the first message decodes the second either way"
   );
-  assert!(
-    Peer::new().accept(&second).as_deref() != Ok(&payload[..]),
-    "and not for one that did not -- which is what takeover means"
+
+  let standalone = Peer::new().accept(&second).as_deref() == Ok(&payload[..]);
+  assert_eq!(
+    standalone, !takeover,
+    "whether the second message stands alone is exactly what takeover decides"
+  );
+  assert_eq!(
+    once(&first),
+    payload,
+    "and the first message always stands alone, so fragments inside one \
+     message share a stream regardless"
   );
 }
 
 #[tokio::test]
-async fn no_context_takeover_resets_between_messages_but_not_within_one() {
-  let (client, _server) = agree_with(
-    ClientConfig::new().client_no_context_takeover(true),
-    ServerConfig::new(),
-  );
-  let (mut peer, stream) = tokio::io::duplex(1 << 16);
-  let mut ws = WebSocket::after_handshake_with_permessage_deflate(
-    stream,
-    Role::Client,
-    client,
-    EncoderConfig::new(),
-  );
-  let payload =
-    b"a sentence that repeats itself, a sentence that repeats itself";
+async fn context_server_takeover_fragmented() {
+  context_cell(Role::Server, true, true).await;
+}
 
-  for _ in 0..2 {
-    ws.begin_compressed_message(OpCode::Binary)
-      .expect("the extension is negotiated")
-      .write_non_final_fragment(&payload[..20])
-      .await
-      .expect("the socket accepts it")
-      .write_final_fragment(&payload[20..])
-      .await
-      .expect("the socket accepts it");
-  }
+#[tokio::test]
+async fn context_server_takeover_final_only() {
+  context_cell(Role::Server, true, false).await;
+}
 
-  let wire = frames(&captured(&mut peer).await);
-  let (first, second) = wire.split_at(2);
-  assert_eq!(
-    once(&message_payload(second)),
-    payload,
-    "each message stands alone once the compressor resets between them"
-  );
-  assert_eq!(
-    once(&message_payload(first)),
-    payload,
-    "and the fragments inside one message still share a stream"
-  );
+#[tokio::test]
+async fn context_server_no_takeover_fragmented() {
+  context_cell(Role::Server, false, true).await;
+}
+
+#[tokio::test]
+async fn context_server_no_takeover_final_only() {
+  context_cell(Role::Server, false, false).await;
+}
+
+#[tokio::test]
+async fn context_client_takeover_fragmented() {
+  context_cell(Role::Client, true, true).await;
+}
+
+#[tokio::test]
+async fn context_client_takeover_final_only() {
+  context_cell(Role::Client, true, false).await;
+}
+
+#[tokio::test]
+async fn context_client_no_takeover_fragmented() {
+  context_cell(Role::Client, false, true).await;
+}
+
+#[tokio::test]
+async fn context_client_no_takeover_final_only() {
+  context_cell(Role::Client, false, false).await;
 }
 
 // ------------------------------------------------------------------- gate-mask
@@ -858,6 +1009,7 @@ where
   ));
 }
 
+#[cfg(feature = "unstable-split")]
 /// The same for the split half, whose `flush` reaches the stream directly.
 async fn every_split_route_is_terminal<S>(ws: &mut WebSocketWrite<S>)
 where
@@ -938,7 +1090,7 @@ async fn a_data_opcode_is_not_a_control_frame() {
 
 #[tokio::test]
 async fn a_control_frame_may_not_be_fragmented() {
-  let (_peer, mut ws) = socket(Role::Server);
+  let (mut peer, mut ws) = socket(Role::Server);
   let writer = ws
     .begin_compressed_message(OpCode::Text)
     .expect("the extension is negotiated");
@@ -955,7 +1107,38 @@ async fn a_control_frame_may_not_be_fragmented() {
     refused.err(),
     Some(WebSocketError::ControlFrameFragmented)
   ));
+  // The error alone would also be returned by a writer that put the illegal
+  // frame on the wire first, so the refusal is only worth as much as this.
+  assert!(
+    captured(&mut peer).await.is_empty(),
+    "the frame was refused before the transport, not after"
+  );
   every_route_is_terminal(&mut ws).await;
+}
+
+/// `gate-begin-errors`: an ordinary Close, with no compressed message open, is
+/// the `ConnectionClosed` case. The existing Close row is the other one -- a
+/// Close accepted through the guard, where the unresolved bit is armed too and
+/// is reported first.
+#[tokio::test]
+async fn begin_after_an_ordinary_close_is_connection_closed() {
+  let (mut peer, mut ws) = socket(Role::Server);
+  ws.write_frame(Frame::close(1000, b""))
+    .await
+    .expect("the socket accepts a close on a clean writer");
+
+  let refused = ws.begin_compressed_message(OpCode::Text);
+  assert!(matches!(
+    refused.err(),
+    Some(WebSocketError::ConnectionClosed)
+  ));
+
+  let wire = frames(&captured(&mut peer).await);
+  assert_eq!(
+    wire.iter().map(|frame| frame.opcode).collect::<Vec<_>>(),
+    vec![CLOSE],
+    "the refused begin added nothing after the close"
+  );
 }
 
 #[tokio::test]
@@ -1212,6 +1395,7 @@ async fn a_failed_vectored_write_is_terminal() {
   an_interrupted_write_is_terminal(After::Fail, true).await;
 }
 
+#[cfg(feature = "unstable-split")]
 async fn an_interrupted_split_write_is_terminal(after: After, vectored: bool) {
   let (_client, server) = agree();
   let sink = Controlled::new(2, after);
@@ -1257,24 +1441,104 @@ async fn an_interrupted_split_write_is_terminal(after: After, vectored: bool) {
   );
 }
 
+#[cfg(feature = "unstable-split")]
 #[tokio::test]
 async fn a_cancelled_buffered_split_write_is_terminal() {
   an_interrupted_split_write_is_terminal(After::Stall, false).await;
 }
 
+#[cfg(feature = "unstable-split")]
 #[tokio::test]
 async fn a_cancelled_vectored_split_write_is_terminal() {
   an_interrupted_split_write_is_terminal(After::Stall, true).await;
 }
 
+#[cfg(feature = "unstable-split")]
 #[tokio::test]
 async fn a_failed_buffered_split_write_is_terminal() {
   an_interrupted_split_write_is_terminal(After::Fail, false).await;
 }
 
+#[cfg(feature = "unstable-split")]
 #[tokio::test]
 async fn a_failed_vectored_split_write_is_terminal() {
   an_interrupted_split_write_is_terminal(After::Fail, true).await;
+}
+
+// ------------------------------------------------------------- guard-flush
+
+#[tokio::test]
+async fn the_guards_flush_reaches_the_transport_and_the_message_continues() {
+  let (sink, mut ws) = controlled(After::Fail, 1 << 16);
+  let writer = ws
+    .begin_compressed_message(OpCode::Binary)
+    .expect("the extension is negotiated")
+    .write_non_final_fragment(b"before the flush ")
+    .await
+    .expect("the socket accepts it");
+
+  let before = sink.touches();
+  let writer = writer
+    .flush()
+    .await
+    .expect("the guard's flush is the route to a buffered transport");
+  assert!(
+    sink.touches() > before,
+    "the connection's own flush is refused while a message is open, so this is \
+     the only route that could have reached the transport"
+  );
+
+  writer
+    .write_final_fragment(b"after it")
+    .await
+    .expect("and the message continues through its own flush");
+
+  let wire = frames(&sink.written());
+  assert_eq!(
+    wire
+      .iter()
+      .map(|frame| (frame.fin, frame.rsv1, frame.opcode))
+      .collect::<Vec<_>>(),
+    vec![(false, true, BINARY), (true, false, CONTINUATION)],
+    "the flush put no frame of its own on the wire"
+  );
+  assert_eq!(once(&message_payload(&wire)), b"before the flush after it");
+}
+
+async fn an_interrupted_guard_flush_is_terminal(after: After) {
+  let (sink, mut ws) = controlled(after, 1 << 16);
+  let writer = ws
+    .begin_compressed_message(OpCode::Binary)
+    .expect("the extension is negotiated")
+    .write_non_final_fragment(b"a fragment that arrives")
+    .await
+    .expect("the socket accepts it");
+
+  sink.exhaust();
+  let attempt = timeout(Duration::from_millis(60), writer.flush()).await;
+  match after {
+    After::Stall => assert!(attempt.is_err(), "a stalled flush never returns"),
+    After::Fail => assert!(matches!(
+      attempt.expect("a failing sink returns").err(),
+      Some(WebSocketError::IoError(_))
+    )),
+  }
+
+  // `flush` takes the writer by value, so either outcome has dropped it without
+  // a final fragment -- which is the same terminal state as a failed write.
+  let before = sink.touches();
+  every_route_is_terminal(&mut ws).await;
+  assert_eq!(sink.touches(), before, "and nothing reached it afterwards");
+}
+
+#[tokio::test]
+async fn a_cancelled_guard_flush_is_terminal() {
+  an_interrupted_guard_flush_is_terminal(After::Stall).await;
+}
+
+#[tokio::test]
+async fn a_failed_guard_flush_is_terminal() {
+  an_interrupted_guard_flush_is_terminal(After::Fail).await;
 }
 
 // ------------------------------------------------------------ the oracle's own control
@@ -1291,6 +1555,12 @@ async fn the_peer_oracle_rejects_a_message_whose_first_block_is_final() {
 
   let mut early = wire[0].payload.clone();
   early[0] |= 0b0000_0001; // BFINAL on the first block
+
+  // This row pins the pair of checks in `accept`, not either one: `StreamEnd`
+  // fires on the first block, and with that check gone the next iteration makes
+  // no progress, so the other one refuses the same input. Removing both does not
+  // fail this row -- `while !input.is_empty()` then has no termination condition
+  // and it hangs instead. Measured all three ways at 7bd253be.
 
   assert_eq!(
     permissively(&early).as_deref(),

@@ -81,9 +81,11 @@ hold the payload in full, not because it is large. An empty non-final fragment
 is a boundary you declared and still puts a frame on the wire.
 
 A message that is begun and never finished -- dropped, cancelled, or stopped by
-an I/O error -- is terminal for the writer. This direction's compression history
-no longer matches what the peer can have received, so every write route then
-fails rather than sending octets the peer would decode to nonsense.
+an I/O error -- is terminal for the writer. It can no longer prove this
+direction's compression history matches what the peer can have received, so
+every write route then fails rather than sending octets the peer would decode to
+nonsense. A guard dropped before its first fragment did write nothing, but by
+then nothing on this side can establish that.
 
 **HTTP Upgrade**
 

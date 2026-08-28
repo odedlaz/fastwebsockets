@@ -684,7 +684,7 @@ impl<'f, S> WebSocket<S> {
   ///
   /// The returned writer owns this connection's compressor until the message
   /// ends, so it is the only write route while it lives -- and if it is dropped
-  /// without a final fragment, every route stays unavailable for good. See
+  /// without a final fragment, every write route stays unavailable for good. See
   /// [`CompressedMessageWriter`].
   ///
   /// Compression is per message, not per connection: negotiating
@@ -696,6 +696,11 @@ impl<'f, S> WebSocket<S> {
   /// writer.
   ///
   /// # Errors
+  ///
+  /// Listed by what the connection is afterwards, which is not the order they
+  /// are checked in. That order is opcode, unresolved message, closed
+  /// connection, encoder -- so a bad opcode is reported whatever else is also
+  /// true, and a closed connection before a missing encoder.
   ///
   /// [`WebSocketError::PermessageDeflateNotNegotiated`] without an encoder,
   /// [`WebSocketError::InvalidValue`] for any other opcode, and
