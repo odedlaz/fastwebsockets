@@ -50,5 +50,5 @@ pub enum WebSocketError {
   /// condition, and `?` would route it here instead.
   #[cfg(feature = "permessage-deflate")]
   #[error("permessage-deflate codec failed")]
-  Compression(#[source] permessage_deflate::CodecError),
+  Compression(#[source] ws_pmd::CodecError),
 }

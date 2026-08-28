@@ -50,7 +50,7 @@ hyper = { version = "1", features = [
 pin-project = { version = "1.0.8", optional = true }
 base64 = { version = "0.22.0", optional = true }
 sha1 = { version = "0.10.5", optional = true }
-permessage-deflate = { version = "0.1.0", path = "../permessage-deflate-stage1", optional = true }
+ws-pmd = { version = "0.1.0", path = "../ws-pmd-rs", optional = true }
 utf-8 = "0.7.5"
 rand = "0.9.3"
 thiserror = "1.0.40"
@@ -73,7 +73,7 @@ upgrade = [
 ]
 simd = ["simdutf8"]
 unstable-split = []
-permessage-deflate = ["dep:permessage-deflate"]
+permessage-deflate = ["dep:ws-pmd"]
 # Axum integration
 with_axum = ["axum-core", "http", "async-trait"]
 

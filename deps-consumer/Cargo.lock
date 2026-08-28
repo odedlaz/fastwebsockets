@@ -25,11 +25,11 @@ name = "fastwebsockets"
 version = "0.10.0"
 dependencies = [
  "bytes",
- "permessage-deflate",
  "rand",
  "thiserror 1.0.69",
  "tokio",
  "utf-8",
+ "ws-pmd",
 ]
 
 [[package]]
@@ -92,15 +92,6 @@ checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
  "simd-adler32",
-]
-
-[[package]]
-name = "permessage-deflate"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "http",
- "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -275,6 +266,15 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "ws-pmd"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "http",
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "zerocopy"

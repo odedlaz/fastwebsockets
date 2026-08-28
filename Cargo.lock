@@ -419,7 +419,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "permessage-deflate",
  "pin-project",
  "rand",
  "sha1",
@@ -430,6 +429,7 @@ dependencies = [
  "trybuild",
  "utf-8",
  "webpki-roots",
+ "ws-pmd",
 ]
 
 [[package]]
@@ -805,15 +805,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "permessage-deflate"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "http",
- "thiserror 2.0.20",
-]
 
 [[package]]
 name = "pin-project"
@@ -1698,6 +1689,15 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "ws-pmd"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "http",
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "yansi"

@@ -167,17 +167,17 @@ pub mod upgrade;
 
 use bytes::Buf;
 #[cfg(feature = "permessage-deflate")]
-use permessage_deflate::CodecError;
+use ws_pmd::CodecError;
 #[cfg(feature = "permessage-deflate")]
-use permessage_deflate::Decoder;
+use ws_pmd::Decoder;
 #[cfg(feature = "permessage-deflate")]
-use permessage_deflate::DecompressedLimit;
+use ws_pmd::DecompressedLimit;
 #[cfg(feature = "permessage-deflate")]
-use permessage_deflate::Encoder;
+use ws_pmd::Encoder;
 #[cfg(feature = "permessage-deflate")]
-use permessage_deflate::EncoderConfig;
+use ws_pmd::EncoderConfig;
 #[cfg(feature = "permessage-deflate")]
-use permessage_deflate::Negotiated;
+use ws_pmd::Negotiated;
 
 use bytes::BytesMut;
 #[cfg(feature = "unstable-split")]
@@ -1079,11 +1079,11 @@ mod tests {
   fn agree() -> (Negotiated, Negotiated) {
     use http::header::SEC_WEBSOCKET_EXTENSIONS;
     use http::HeaderMap;
-    use permessage_deflate::ClientConfig;
-    use permessage_deflate::ClientOffer;
-    use permessage_deflate::PmdComposition;
-    use permessage_deflate::ServerConfig;
-    use permessage_deflate::ServerHandshake;
+    use ws_pmd::ClientConfig;
+    use ws_pmd::ClientOffer;
+    use ws_pmd::PmdComposition;
+    use ws_pmd::ServerConfig;
+    use ws_pmd::ServerHandshake;
 
     let config = ClientConfig::new();
 

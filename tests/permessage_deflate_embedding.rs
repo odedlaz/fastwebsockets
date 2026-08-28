@@ -11,13 +11,13 @@ use fastwebsockets::Role;
 use fastwebsockets::WebSocket;
 use http::header::SEC_WEBSOCKET_EXTENSIONS;
 use http::HeaderMap;
-use permessage_deflate::ClientConfig;
-use permessage_deflate::ClientOffer;
-use permessage_deflate::EncoderConfig;
-use permessage_deflate::Negotiated;
-use permessage_deflate::PmdComposition;
-use permessage_deflate::ServerConfig;
-use permessage_deflate::ServerHandshake;
+use ws_pmd::ClientConfig;
+use ws_pmd::ClientOffer;
+use ws_pmd::EncoderConfig;
+use ws_pmd::Negotiated;
+use ws_pmd::PmdComposition;
+use ws_pmd::ServerConfig;
+use ws_pmd::ServerHandshake;
 
 /// One real handshake, both sides of it. `Negotiated` has no public
 /// constructor, so this is the only route an external caller has to one.
