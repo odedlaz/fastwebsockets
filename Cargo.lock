@@ -1704,7 +1704,8 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "ws-pmd"
 version = "0.1.0"
-source = "git+https://github.com/odedlaz/ws-pmd-rs.git?rev=edb2364f727736928c6730fd259e1b6d63c7a451#edb2364f727736928c6730fd259e1b6d63c7a451"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c5ba7a073061f7797f894f29bc4a6d15c40052656dcf9491297ef5195ee7f08"
 dependencies = [
  "flate2",
  "http",
