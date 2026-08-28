@@ -50,14 +50,11 @@ hyper = { version = "1", features = [
 pin-project = { version = "1.0.8", optional = true }
 base64 = { version = "0.22.0", optional = true }
 sha1 = { version = "0.10.5", optional = true }
-# An equality requirement, not Cargo's usual compatible range. This host
-# publicly documents that the codec's `Compression` error cannot surface from
-# `begin_compressed_message`, and the writer arms `unresolved_compressed` only
-# after `begin_streaming_message` returns -- so a compatible 0.1.x that adds a
-# reachable variant to the non-exhaustive `CodecError` would be returned without
-# terminalizing this host's write state. Relax to `"0.1"` once the terminal bit
-# is armed before any fallible codec begin.
-ws-pmd = { version = "=0.1.0", optional = true }
+# A compatible range is safe because the host treats every `CodecError` as
+# terminal: `begin_compressed_message` arms its unresolved bit before calling the
+# codec, so a variant added to the non-exhaustive enum in a later 0.1.x cannot
+# leave this connection's write state looking untouched.
+ws-pmd = { version = "0.1", optional = true }
 utf-8 = "0.7.5"
 rand = "0.9.3"
 thiserror = "1.0.40"

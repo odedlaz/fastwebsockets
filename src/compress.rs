@@ -249,12 +249,13 @@ impl WriteHalf {
       return Err(WebSocketError::PermessageDeflateNotNegotiated);
     };
 
-    // Past this line the encoder is committed even though no backend call has
-    // run yet, so the bit is armed in the same breath.
+    // Armed before the call, not after. Every `CodecError` is terminal for this
+    // host, so a refused begin has to leave the connection declining further
+    // compressed writes rather than looking untouched.
+    *unresolved_compressed = true;
     let message = encoder
       .begin_streaming_message()
       .map_err(WebSocketError::Compression)?;
-    *unresolved_compressed = true;
 
     Ok(CompressedMessageWriter {
       stream,

@@ -725,9 +725,10 @@ impl<'f, S> WebSocket<S> {
   /// and it reports rather than causes: an earlier message ended without a
   /// final fragment, leaving the connection in the state described above.
   ///
-  /// The codec's own [`WebSocketError::Compression`] cannot surface here. It
-  /// would mean the compressor was still lent out, and the flag checked above
-  /// is cleared only after the commit that hands it back.
+  /// The codec's own [`WebSocketError::Compression`] is terminal in the same
+  /// way, and it causes rather than reports: the codec refused to start the
+  /// message. The bit is set before that call, so the connection declines
+  /// further compressed writes instead of looking untouched.
   #[cfg(feature = "permessage-deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "permessage-deflate")))]
   pub fn begin_compressed_message(
