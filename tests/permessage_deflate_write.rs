@@ -320,6 +320,10 @@ struct Sink {
   written: Vec<u8>,
   /// Every transport call, so a row can assert a later write never reached it.
   touches: usize,
+  /// Only the vectored ones. `poll_write_vectored` has a default impl that
+  /// forwards to `poll_write`, so counting transport calls alone cannot tell
+  /// which branch of the serializer ran.
+  writev_touches: usize,
 }
 
 /// A transport that accepts `budget` octets and then stalls or fails.
@@ -349,6 +353,14 @@ impl Controlled {
       .lock()
       .expect("no row panics while holding it")
       .touches
+  }
+
+  fn writev_touches(&self) -> usize {
+    self
+      .sink
+      .lock()
+      .expect("no row panics while holding it")
+      .writev_touches
   }
 
   fn written(&self) -> Vec<u8> {
@@ -382,6 +394,42 @@ impl AsyncWrite for Controlled {
     sink.written.extend_from_slice(&buf[..take]);
     sink.budget -= take;
     Poll::Ready(Ok(take))
+  }
+
+  fn poll_write_vectored(
+    self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    bufs: &[io::IoSlice<'_>],
+  ) -> Poll<Result<usize, io::Error>> {
+    let after = self.after;
+    let mut sink = self.sink.lock().expect("no row panics while holding it");
+    sink.touches += 1;
+    sink.writev_touches += 1;
+    if sink.budget == 0 {
+      return match after {
+        After::Stall => Poll::Pending,
+        After::Fail => {
+          Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink")))
+        }
+      };
+    }
+    let mut wrote = 0;
+    for buf in bufs {
+      let take = buf.len().min(sink.budget);
+      sink.written.extend_from_slice(&buf[..take]);
+      sink.budget -= take;
+      wrote += take;
+      if sink.budget == 0 {
+        break;
+      }
+    }
+    Poll::Ready(Ok(wrote))
+  }
+
+  /// Both slices are spent, so the serializer's two-iovec loop is answered the
+  /// way a real vectored transport answers it.
+  fn is_write_vectored(&self) -> bool {
+    true
   }
 
   fn poll_flush(
@@ -1133,6 +1181,11 @@ async fn an_interrupted_write_is_terminal(after: After, vectored: bool) {
     !sink.written().is_empty(),
     "a prefix reached the peer, which is why this is unrecoverable"
   );
+  assert_eq!(
+    sink.writev_touches() > 0,
+    vectored,
+    "the interrupted frame went through the branch this row is named for"
+  );
 
   let before = sink.touches();
   every_route_is_terminal(&mut ws).await;
@@ -1159,7 +1212,7 @@ async fn a_failed_vectored_write_is_terminal() {
   an_interrupted_write_is_terminal(After::Fail, true).await;
 }
 
-async fn an_interrupted_split_write_is_terminal(after: After) {
+async fn an_interrupted_split_write_is_terminal(after: After, vectored: bool) {
   let (_client, server) = agree();
   let sink = Controlled::new(2, after);
   let (_read, mut write) =
@@ -1170,6 +1223,8 @@ async fn an_interrupted_split_write_is_terminal(after: After) {
       server,
       EncoderConfig::new(),
     );
+  write.set_writev(vectored);
+  write.set_writev_threshold(0);
 
   let writer = write
     .begin_compressed_message(OpCode::Binary)
@@ -1187,6 +1242,12 @@ async fn an_interrupted_split_write_is_terminal(after: After) {
     )),
   }
 
+  assert_eq!(
+    sink.writev_touches() > 0,
+    vectored,
+    "the interrupted frame went through the branch this row is named for"
+  );
+
   let before = sink.touches();
   every_split_route_is_terminal(&mut write).await;
   assert_eq!(
@@ -1197,13 +1258,23 @@ async fn an_interrupted_split_write_is_terminal(after: After) {
 }
 
 #[tokio::test]
-async fn a_cancelled_split_write_is_terminal() {
-  an_interrupted_split_write_is_terminal(After::Stall).await;
+async fn a_cancelled_buffered_split_write_is_terminal() {
+  an_interrupted_split_write_is_terminal(After::Stall, false).await;
 }
 
 #[tokio::test]
-async fn a_failed_split_write_is_terminal() {
-  an_interrupted_split_write_is_terminal(After::Fail).await;
+async fn a_cancelled_vectored_split_write_is_terminal() {
+  an_interrupted_split_write_is_terminal(After::Stall, true).await;
+}
+
+#[tokio::test]
+async fn a_failed_buffered_split_write_is_terminal() {
+  an_interrupted_split_write_is_terminal(After::Fail, false).await;
+}
+
+#[tokio::test]
+async fn a_failed_vectored_split_write_is_terminal() {
+  an_interrupted_split_write_is_terminal(After::Fail, true).await;
 }
 
 // ------------------------------------------------------------ the oracle's own control
