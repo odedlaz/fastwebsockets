@@ -1707,6 +1707,26 @@ async fn an_automatic_close_does_not_escape_the_terminal_state() {
     ws.begin_compressed_message(OpCode::Text)
       .expect("the extension is negotiated"),
   );
+
+  // First arm: an ordinary data frame owes the peer nothing, so the terminal
+  // state has no obligation to refuse and the read returns it. Without this the
+  // row could not tell "reads that owe a reply are refused" from "reads are
+  // refused".
+  tokio::io::AsyncWriteExt::write_all(
+    &mut peer,
+    &raw_frame(false, TEXT, [5, 6, 7, 8], b"ordinary"),
+  )
+  .await
+  .expect("the socket accepts it");
+  let frame = timeout(Duration::from_millis(200), ws.read_frame())
+    .await
+    .expect("the read returns rather than hanging")
+    .expect("a read owing nothing is not the guard's business");
+  assert_eq!(frame.opcode, OpCode::Text);
+  assert_eq!(&frame.payload[..], b"ordinary");
+
+  // Second arm: same still-unresolved connection, and now the frame read owes a
+  // Close reply.
   tokio::io::AsyncWriteExt::write_all(
     &mut peer,
     &raw_frame(false, CLOSE, [1, 2, 3, 4], &[0x03, 0xe8]),

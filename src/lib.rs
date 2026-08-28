@@ -691,11 +691,11 @@ impl<'f, S> WebSocket<S> {
   /// owing the peer an automatic reply sends it through the same half, so the
   /// read reports this too -- but only while this side has sent no Close, since
   /// one that has skips the reply rather than attempting it. The state does not
-  /// by itself stop a read that owes nothing: a connection whose every write
-  /// route is gone can still read the peer's Close, which is the whole point of
-  /// not dropping the socket. A split connection's read half never consults the
-  /// guard at all -- a refusal from its send callback arrives wrapped as
-  /// [`WebSocketError::SendError`]. See [`CompressedMessageWriter`].
+  /// by itself reject a read that creates no automatic send obligation: a
+  /// connection whose every write route is gone still reads ordinary data, and
+  /// still reads the peer's Close, which is the whole point of not dropping the
+  /// socket. Unrelated I/O, parse and closed-state errors are unaffected either
+  /// way. See [`CompressedMessageWriter`].
   ///
   /// Compression is per message, not per connection: negotiating
   /// permessage-deflate does not make [`write_frame`](Self::write_frame)
