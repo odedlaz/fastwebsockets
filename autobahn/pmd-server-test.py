@@ -361,9 +361,8 @@ def main():
     if existing:
         sys.exit("refusing to run: a container named %s already exists (%s)"
                  % (CONTAINER, existing))
-    for busy in (PORT, 9001):
-        if not port_free(busy):
-            sys.exit("refusing to run: port %d is already in use" % busy)
+    if not port_free():
+        sys.exit("refusing to run: port %d is already in use" % PORT)
 
     selftest(manifest)
 
@@ -398,7 +397,7 @@ def main():
             "docker", "run", "--name", CONTAINER,
             "-v", "%s:/fuzzingclient.json:ro" % spec,
             "-v", "%s/reports:/reports" % AUTOBAHN,
-            "-p", "9001:9001", "--net=host", "--rm", IMAGE,
+            "--net=host", "--rm", IMAGE,
             "wstest", "-m", "fuzzingclient", "-s", "fuzzingclient.json",
         ], cwd=str(AUTOBAHN), timeout=RUN_TIMEOUT_S)
         print("tester exit=%d, wall %.1f min"
