@@ -41,8 +41,10 @@ use crate::WriteHalf;
 ///
 /// So the connection records the unfinished message separately from the codec,
 /// and every write route on it -- `write_frame`, `flush`, another
-/// `begin_compressed_message` -- then fails with
-/// [`WebSocketError::UnfinishedCompressedMessage`] before touching the stream.
+/// `begin_compressed_message` carrying a valid Text or Binary opcode -- then
+/// fails with [`WebSocketError::UnfinishedCompressedMessage`] before touching
+/// the stream. The opcode is checked first, so an invalid one is still
+/// `InvalidValue` here as anywhere.
 /// Only a final fragment that is fully written and committed clears it.
 ///
 /// # Example

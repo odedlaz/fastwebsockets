@@ -697,10 +697,13 @@ impl<'f, S> WebSocket<S> {
   ///
   /// # Errors
   ///
-  /// Listed by what the connection is afterwards, which is not the order they
-  /// are checked in. That order is opcode, unresolved message, closed
-  /// connection, encoder -- so a bad opcode is reported whatever else is also
-  /// true, and a closed connection before a missing encoder.
+  /// Grouped by what the connection is afterwards, not by which check runs
+  /// first: this is not a precedence list. One overlap is guaranteed, because it
+  /// is the one that decides whether a caller may still shut down cleanly --
+  /// with a valid [`OpCode::Text`] or [`OpCode::Binary`] opcode, a connection
+  /// that is both unresolved and closed reports
+  /// [`WebSocketError::UnfinishedCompressedMessage`]. The rest of the order is
+  /// deliberately not promised.
   ///
   /// [`WebSocketError::PermessageDeflateNotNegotiated`] without an encoder,
   /// [`WebSocketError::InvalidValue`] for any other opcode, and
