@@ -684,8 +684,10 @@ impl<'f, S> WebSocket<S> {
   ///
   /// The returned writer owns this connection's compressor until the message
   /// ends, so it is the only write route while it lives -- and if it is dropped
-  /// without a final fragment, every write route stays unavailable for good. See
-  /// [`CompressedMessageWriter`].
+  /// without a final fragment, every write route stays unavailable for good, and
+  /// so does any [`read_frame`](Self::read_frame) that owes the peer an
+  /// automatic Pong or Close reply, because that reply is a write. A read with
+  /// nothing to send still succeeds. See [`CompressedMessageWriter`].
   ///
   /// Compression is per message, not per connection: negotiating
   /// permessage-deflate does not make [`write_frame`](Self::write_frame)
