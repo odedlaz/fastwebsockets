@@ -24,8 +24,9 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use ws_pmd::ClientConfig;
 use ws_pmd::ClientOffer;
 use ws_pmd::EncoderConfig;
@@ -68,18 +69,30 @@ fn classify<T>(result: Result<T, WebSocketError>) -> Built {
   }
 }
 
-/// The socket task reports through a retained sender the server also holds, so
-/// a panic before send would otherwise park the receiver until CI's own bound.
+/// The whole wait: handoff out of the service, then the join.
 const REPORT_BOUND: Duration = Duration::from_secs(10);
 
-/// The axum row's shared state: one sender, handed to the first request.
-type SocketReport = Arc<Mutex<Option<mpsc::Sender<Result<Built, String>>>>>;
+/// The spawned socket task, carrying what it built or why it could not say.
+type SocketTask = tokio::task::JoinHandle<Result<Built, String>>;
 
-/// Why a server task that ended before the socket reported is a failure.
+/// Carries that task out of the service exactly once.
 ///
-/// The service closure holds a sender for as long as the server lives, so a
-/// server that dies leaves the receiver nothing to close it with. Awaiting the
-/// handle alongside the receive is what turns that into a named cause.
+/// Taken, not cloned: both service closures outlive every request, so a sender
+/// left behind in one parks the receiver on a handoff that can never arrive.
+type SocketHandoff = Arc<Mutex<Option<oneshot::Sender<SocketTask>>>>;
+
+/// Hands the spawned socket task to the waiting test.
+///
+/// Discarding the send would drop the handle, detaching the task, and the test
+/// would then see an expired deadline rather than this failure.
+fn hand_over(handoff: &SocketHandoff, socket: SocketTask) {
+  let_assert!(
+    Some(sender) = handoff.lock().expect("the handoff lock is poisoned").take()
+  );
+  let_assert!(Ok(()) = sender.send(socket));
+}
+
+/// Why a server task that ended before the handoff is a failure.
 fn server_ended(
   outcome: Result<Result<(), String>, tokio::task::JoinError>,
 ) -> String {
@@ -90,38 +103,46 @@ fn server_ended(
   }
 }
 
-/// Awaits the socket task's report, short-circuiting if the server fails first.
+/// What the socket task reported, or the named reason there is none.
 ///
-/// A server that finishes cleanly is the normal path -- `with_upgrades` hands
-/// the stream to the upgrade future and the connection future completes -- so
-/// only an error or a panic ends the wait early. Without that arm the sender
-/// the server holds keeps the receive parked on nothing.
-async fn await_report(
-  rx: &mut mpsc::Receiver<Result<Built, String>>,
+/// The server arm covers a server that dies before its handler runs; the join
+/// covers a panic between the handoff and the report.
+async fn socket_outcome(
+  mut rx: oneshot::Receiver<SocketTask>,
+  server: tokio::task::JoinHandle<Result<(), String>>,
+) -> Result<Built, String> {
+  let waited = tokio::time::timeout(REPORT_BOUND, async move {
+    let raced = tokio::select! {
+      handed = &mut rx => Some(handed),
+      joined = server => match joined {
+        // The normal path: `with_upgrades` gives the stream to the upgrade
+        // future, so the connection future completes while the socket lives.
+        Ok(Ok(())) => None,
+        failed => return Err(server_ended(failed)),
+      },
+    };
+    // Outside the select: its first branch still borrows `rx` inside it.
+    let handed = match raced {
+      Some(handed) => handed,
+      None => rx.await,
+    };
+    let socket = handed.map_err(|_| {
+      "the service never handed over the socket task".to_owned()
+    })?;
+    match socket.await {
+      Ok(reported) => reported,
+      Err(join) => Err(format!("the socket task panicked: {join}")),
+    }
+  })
+  .await;
+  waited.unwrap_or_else(|_| Err(format!("no report within {REPORT_BOUND:?}")))
+}
+
+async fn await_socket(
+  rx: oneshot::Receiver<SocketTask>,
   server: tokio::task::JoinHandle<Result<(), String>>,
 ) -> Built {
-  let mut server = Some(server);
-  let_assert!(
-    Ok(reported) = tokio::time::timeout(REPORT_BOUND, async {
-      loop {
-        let joined = match server.as_mut() {
-          None => return rx.recv().await,
-          Some(handle) => tokio::select! {
-            report = rx.recv() => return report,
-            joined = handle => joined,
-          },
-        };
-        server = None;
-        match joined {
-          Ok(Ok(())) => continue,
-          failed => return Some(Err(server_ended(failed))),
-        }
-      }
-    })
-    .await
-  );
-  let_assert!(Some(report) = reported);
-  let_assert!(Ok(built) = report);
+  let_assert!(Ok(built) = socket_outcome(rx, server).await);
   built
 }
 
@@ -145,6 +166,28 @@ fn only_a_missing_agreement_reads_as_plain() {
   assert!(!cause.is_empty());
 }
 
+/// The join arm's known-positive.
+///
+/// Both upgrade rows below report through a socket task that finishes, so they
+/// pass whether or not it is joined -- and they are the specificity control for
+/// this row, since a harness that named every outcome a panic would fail them.
+/// Only a task that panics before reporting shows the join is there: detached,
+/// this row would spend the whole `REPORT_BOUND` and name the bound instead.
+#[tokio::test]
+async fn a_panicking_socket_task_is_named_rather_than_timed_out() {
+  let (sender, rx) = oneshot::channel();
+  let socket: SocketTask =
+    tokio::spawn(async { panic!("the socket task blew up") });
+  let_assert!(Ok(()) = sender.send(socket));
+
+  let started = Instant::now();
+  let_assert!(
+    Err(cause) = socket_outcome(rx, tokio::spawn(async { Ok(()) })).await
+  );
+  assert!(cause.contains("the socket task panicked"));
+  assert!(started.elapsed() < REPORT_BOUND);
+}
+
 /// Runs one real hyper upgrade and reports what the server-side socket became.
 ///
 /// `attach` selects whether the host installs its finalized agreement, so the
@@ -155,9 +198,8 @@ async fn upgrade_once(attach: bool) -> Built {
       tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0u16)).await
   );
   let_assert!(Ok(bind_addr) = listener.local_addr());
-  // Capacity one: exactly one report is expected, and a bounded channel shows
-  // a second sender as backpressure rather than queueing it out of sight.
-  let (tx, mut rx) = mpsc::channel::<Result<Built, String>>(1);
+  let (sender, rx) = oneshot::channel::<SocketTask>();
+  let handoff: SocketHandoff = Arc::new(Mutex::new(Some(sender)));
 
   let server = tokio::spawn(async move {
     let (stream, _) = listener
@@ -166,7 +208,7 @@ async fn upgrade_once(attach: bool) -> Built {
       .map_err(|err| format!("accept failed: {err}"))?;
     let io = TokioIo::new(stream);
     let service = service_fn(move |mut req: Request<Incoming>| {
-      let tx = tx.clone();
+      let handoff = Arc::clone(&handoff);
       async move {
         let (mut response, fut) = upgrade::upgrade(&mut req)?;
 
@@ -187,17 +229,19 @@ async fn upgrade_once(attach: bool) -> Built {
           fut
         };
 
-        tokio::spawn(async move {
-          // The only public tell: a socket with no encoder refuses here, and
-          // refuses before touching the stream.
-          let report = match fut.await {
-            Ok(mut ws) => {
-              Ok(classify(ws.begin_compressed_message(OpCode::Binary)))
+        hand_over(
+          &handoff,
+          tokio::spawn(async move {
+            // The only public tell: a socket with no encoder refuses here, and
+            // refuses before touching the stream.
+            match fut.await {
+              Ok(mut ws) => {
+                Ok(classify(ws.begin_compressed_message(OpCode::Binary)))
+              }
+              Err(err) => Err(format!("the upgrade future failed: {err}")),
             }
-            Err(err) => Err(format!("the upgrade future failed: {err}")),
-          };
-          let _ = tx.send(report).await;
-        });
+          }),
+        );
 
         Ok::<_, fastwebsockets::WebSocketError>(response)
       }
@@ -235,7 +279,7 @@ async fn upgrade_once(attach: bool) -> Built {
       fastwebsockets::handshake::client(&TestExecutor, req, stream).await
   );
 
-  await_report(&mut rx, server).await
+  await_socket(rx, server).await
 }
 
 #[tokio::test]
@@ -264,7 +308,7 @@ async fn the_axum_constructor_also_carries_the_agreement() {
   async fn handler(
     headers: HeaderMap,
     incoming: upgrade::IncomingUpgrade,
-    tx: axum::extract::State<SocketReport>,
+    handoff: axum::extract::State<SocketHandoff>,
   ) -> impl IntoResponse {
     let_assert!(Ok((mut response, fut)) = incoming.upgrade());
     let handshake = ServerHandshake::accept(ServerConfig::new(), &headers)
@@ -279,25 +323,24 @@ async fn the_axum_constructor_also_carries_the_agreement() {
       .expect("the server selected it");
     let fut = fut.with_permessage_deflate(negotiated, EncoderConfig::new());
 
-    // Taken, not cloned: the router state outlives every request, so a clone
-    // left behind there keeps the receiver waiting on a sender nothing holds.
-    let_assert!(
-      Some(tx) = tx.0.lock().expect("the state lock is poisoned").take()
+    hand_over(
+      &handoff,
+      tokio::spawn(async move {
+        match fut.await {
+          Ok(mut ws) => {
+            Ok(classify(ws.begin_compressed_message(OpCode::Binary)))
+          }
+          Err(err) => Err(format!("the upgrade future failed: {err}")),
+        }
+      }),
     );
-    tokio::spawn(async move {
-      let report = match fut.await {
-        Ok(mut ws) => Ok(classify(ws.begin_compressed_message(OpCode::Binary))),
-        Err(err) => Err(format!("the upgrade future failed: {err}")),
-      };
-      let _ = tx.send(report).await;
-    });
     response
   }
 
-  let (tx, mut rx) = mpsc::channel::<Result<Built, String>>(1);
+  let (sender, rx) = oneshot::channel::<SocketTask>();
   let app = Router::new()
     .route("/", get(handler))
-    .with_state(Arc::new(Mutex::new(Some(tx))));
+    .with_state(Arc::new(Mutex::new(Some(sender))));
   let_assert!(
     Ok(listener) =
       tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0u16)).await
@@ -334,5 +377,5 @@ async fn the_axum_constructor_also_carries_the_agreement() {
       fastwebsockets::handshake::client(&TestExecutor, req, stream).await
   );
 
-  assert!(await_report(&mut rx, server).await == Built::Compressed);
+  assert!(await_socket(rx, server).await == Built::Compressed);
 }
