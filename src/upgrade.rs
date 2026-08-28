@@ -138,6 +138,11 @@ impl UpgradeFut {
   /// after finalization -- compiles and connects, and configures the codecs for
   /// a wire contract the peer was never sent.
   ///
+  /// The omission is the same disagreement in the other direction: if the final
+  /// response accepts `permessage-deflate` and this method is never called, the
+  /// socket uses plain codecs and rejects the peer's first compressed frame as
+  /// [`WebSocketError::ReservedBitsNotZero`].
+  ///
   /// Calling this more than once is last-call-wins: the most recent agreement
   /// replaces any previous one, and the replaced `Negotiated` is dropped
   /// without minting codecs.

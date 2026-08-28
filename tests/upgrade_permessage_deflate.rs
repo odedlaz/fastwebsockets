@@ -7,6 +7,7 @@
 
 use fastwebsockets::upgrade;
 use fastwebsockets::OpCode;
+use fastwebsockets::WebSocketError;
 use http_body_util::Empty;
 use hyper::body::Bytes;
 use hyper::body::Incoming;
@@ -20,6 +21,7 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use std::future::Future;
 use std::net::Ipv6Addr;
+use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use ws_pmd::ClientConfig;
@@ -49,6 +51,43 @@ where
 enum Built {
   Compressed,
   Plain,
+  /// A begin error other than `PermessageDeflateNotNegotiated`, kept with its
+  /// cause. Collapsing every error to `Plain` would let a broken attached
+  /// encoder satisfy the negative row it is supposed to fail.
+  Refused(String),
+}
+
+/// Reads one `begin_compressed_message` outcome back as a constructor choice.
+fn classify<T>(result: Result<T, WebSocketError>) -> Built {
+  match result {
+    Ok(_) => Built::Compressed,
+    Err(WebSocketError::PermessageDeflateNotNegotiated) => Built::Plain,
+    Err(other) => Built::Refused(format!("{other}")),
+  }
+}
+
+/// The socket task reports through a retained sender the server also holds, so
+/// a panic before send would otherwise park the receiver until CI's own bound.
+const REPORT_BOUND: Duration = Duration::from_secs(10);
+
+/// The classifier's own known-positive.
+///
+/// Both upgrade rows below report `Plain` on the path this crate really takes,
+/// so they pass whether or not the error is discriminated. Only a begin error
+/// this crate does not currently produce can show that the discrimination is
+/// there, which is the failure `Refused` exists to catch.
+#[test]
+fn only_a_missing_agreement_reads_as_plain() {
+  assert!(classify(Ok::<(), WebSocketError>(())) == Built::Compressed);
+  assert!(
+    classify(Err::<(), _>(WebSocketError::PermessageDeflateNotNegotiated))
+      == Built::Plain
+  );
+  let_assert!(
+    Built::Refused(cause) =
+      classify(Err::<(), _>(WebSocketError::UnfinishedCompressedMessage))
+  );
+  assert!(!cause.is_empty());
 }
 
 /// Runs one real hyper upgrade and reports what the server-side socket became.
@@ -92,11 +131,8 @@ async fn upgrade_once(attach: bool) -> Built {
           let_assert!(Ok(mut ws) = fut.await);
           // The only public tell: a socket with no encoder refuses here, and
           // refuses before touching the stream.
-          let built = match ws.begin_compressed_message(OpCode::Binary) {
-            Ok(_) => Built::Compressed,
-            Err(_) => Built::Plain,
-          };
-          let _ = tx.send(built);
+          let _ =
+            tx.send(classify(ws.begin_compressed_message(OpCode::Binary)));
         });
 
         Ok::<_, fastwebsockets::WebSocketError>(response)
@@ -134,7 +170,10 @@ async fn upgrade_once(attach: bool) -> Built {
       fastwebsockets::handshake::client(&TestExecutor, req, stream).await
   );
 
-  let_assert!(Some(built) = rx.recv().await);
+  let_assert!(
+    Ok(reported) = tokio::time::timeout(REPORT_BOUND, rx.recv()).await
+  );
+  let_assert!(Some(built) = reported);
   built
 }
 
@@ -182,11 +221,7 @@ async fn the_axum_constructor_also_carries_the_agreement() {
     let tx = tx.0.clone();
     tokio::spawn(async move {
       let_assert!(Ok(mut ws) = fut.await);
-      let built = match ws.begin_compressed_message(OpCode::Binary) {
-        Ok(_) => Built::Compressed,
-        Err(_) => Built::Plain,
-      };
-      let _ = tx.send(built);
+      let _ = tx.send(classify(ws.begin_compressed_message(OpCode::Binary)));
     });
     response
   }
@@ -227,6 +262,9 @@ async fn the_axum_constructor_also_carries_the_agreement() {
       fastwebsockets::handshake::client(&TestExecutor, req, stream).await
   );
 
-  let_assert!(Some(built) = rx.recv().await);
+  let_assert!(
+    Ok(reported) = tokio::time::timeout(REPORT_BOUND, rx.recv()).await
+  );
+  let_assert!(Some(built) = reported);
   assert!(built == Built::Compressed);
 }

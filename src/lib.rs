@@ -728,7 +728,7 @@ impl<'f, S> WebSocket<S> {
   /// The codec's own [`WebSocketError::Compression`] is terminal in the same
   /// way, and it causes rather than reports: the codec refused to start the
   /// message. The bit is set before that call, so the connection declines
-  /// further compressed writes instead of looking untouched.
+  /// further writes instead of looking untouched.
   #[cfg(feature = "permessage-deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "permessage-deflate")))]
   pub fn begin_compressed_message(

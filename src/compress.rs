@@ -251,7 +251,7 @@ impl WriteHalf {
 
     // Armed before the call, not after. Every `CodecError` is terminal for this
     // host, so a refused begin has to leave the connection declining further
-    // compressed writes rather than looking untouched.
+    // writes rather than looking untouched.
     *unresolved_compressed = true;
     let message = encoder
       .begin_streaming_message()
