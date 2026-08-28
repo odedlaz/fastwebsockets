@@ -156,4 +156,4 @@ lto = true
 codegen-units = 1
 
 [package.metadata.docs.rs]
-features = ["upgrade", "with_axum"]
+features = ["upgrade", "with_axum", "permessage-deflate", "unstable-split"]

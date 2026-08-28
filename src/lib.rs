@@ -680,11 +680,6 @@ impl<'f, S> WebSocket<S> {
     Ok(())
   }
 
-  /// Flushes the data from the underlying stream.
-  ///
-  /// if the underlying stream is buffered (i.e: TlsStream<TcpStream>), it is needed to call flush
-  /// to be sure that the written frame are correctly pushed down to the bottom stream/channel.
-  ///
   /// Begins a compressed message, written one fragment at a time.
   ///
   /// The returned writer owns this connection's compressor until the message
@@ -705,8 +700,17 @@ impl<'f, S> WebSocket<S> {
   /// [`WebSocketError::PermessageDeflateNotNegotiated`] without an encoder,
   /// [`WebSocketError::InvalidValue`] for any other opcode, and
   /// [`WebSocketError::ConnectionClosed`] once a Close frame has been sent.
-  /// None of the three touches the stream or the compressor, so the connection
-  /// is exactly as usable afterwards as it was before.
+  /// None of those three touches the stream or the compressor, so the
+  /// connection is exactly as usable afterwards as it was before.
+  ///
+  /// [`WebSocketError::UnfinishedCompressedMessage`] is the one that is not,
+  /// and it reports rather than causes: an earlier message ended without a
+  /// final fragment, so this route and every other write route are
+  /// unavailable for good.
+  ///
+  /// The codec's own [`WebSocketError::Compression`] cannot surface here. It
+  /// would mean the compressor was still lent out, and the flag checked above
+  /// is cleared only after the commit that hands it back.
   #[cfg(feature = "permessage-deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "permessage-deflate")))]
   pub fn begin_compressed_message(
@@ -718,6 +722,11 @@ impl<'f, S> WebSocket<S> {
       .begin_compressed_message(&mut self.stream, opcode)
   }
 
+  /// Flushes the data from the underlying stream.
+  ///
+  /// if the underlying stream is buffered (i.e: `TlsStream<TcpStream>`), it is
+  /// needed to call flush to be sure that the written frame are correctly
+  /// pushed down to the bottom stream/channel.
   pub async fn flush(&mut self) -> Result<(), WebSocketError>
   where
     S: AsyncWrite + Unpin,
