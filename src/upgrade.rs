@@ -117,8 +117,8 @@ where
 pub struct UpgradeFut {
   #[pin]
   inner: hyper::upgrade::OnUpgrade,
-  // Installed after the host has committed its response headers, so the
-  // agreement and the `Sec-WebSocket-Extensions` it answers cannot disagree.
+  // Set by `with_permessage_deflate` after the host has built its response.
+  // Nothing here checks the pairing; see that method's contract.
   #[cfg(feature = "permessage-deflate")]
   permessage_deflate: Option<(Negotiated, EncoderConfig)>,
 }
@@ -127,9 +127,20 @@ pub struct UpgradeFut {
 impl UpgradeFut {
   /// Builds the socket with a settled `permessage-deflate` agreement.
   ///
-  /// `negotiated` must come from the response the host actually sent --
-  /// `ServerHandshake::finish` commits the two together, and the codecs are
-  /// configured for that wire contract alone.
+  /// # Pairing
+  ///
+  /// This is a contract on the caller, and nothing in the types enforces it.
+  /// `negotiated` must be the value returned by
+  /// [`ServerHandshake::finish`](ws_pmd::ServerHandshake::finish) called
+  /// against the exact final response paired with this future, and that
+  /// response must not change afterwards. A `Negotiated` finalized against some
+  /// other response -- an earlier draft, a different connection, or one edited
+  /// after finalization -- compiles and connects, and configures the codecs for
+  /// a wire contract the peer was never sent.
+  ///
+  /// Calling this more than once is last-call-wins: the most recent agreement
+  /// replaces any previous one, and the replaced `Negotiated` is dropped
+  /// without minting codecs.
   #[cfg_attr(docsrs, doc(cfg(feature = "permessage-deflate")))]
   #[must_use]
   pub fn with_permessage_deflate(

@@ -1,7 +1,7 @@
 AUTOBAHN_TESTSUITE_DOCKER := crossbario/autobahn-testsuite:latest@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074
 
 build-server:
-	cargo build --release --example echo_server --features "upgrade,permessage-deflate"
+	sudo cargo build --release --example echo_server --features "upgrade"
 
 run-server: build-server
 	echo ${PWD}

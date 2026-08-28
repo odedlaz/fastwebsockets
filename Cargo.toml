@@ -10,6 +10,11 @@ repository = "https://github.com/denoland/fastwebsockets"
 [[example]]
 name = "echo_server"
 path = "examples/echo_server.rs"
+required-features = ["upgrade"]
+
+[[example]]
+name = "echo_server_pmd"
+path = "examples/echo_server_pmd.rs"
 required-features = ["upgrade", "permessage-deflate"]
 
 [[example]]
@@ -116,6 +121,11 @@ features = ["rust_backend"]
 name = "upgrade"
 path = "tests/upgrade.rs"
 required-features = ["upgrade"]
+
+[[test]]
+name = "upgrade_permessage_deflate"
+path = "tests/upgrade_permessage_deflate.rs"
+required-features = ["upgrade", "permessage-deflate"]
 
 [[test]]
 name = "split"

@@ -13,51 +13,26 @@
 // limitations under the License.
 
 use fastwebsockets::upgrade;
-use fastwebsockets::FragmentCollector;
 use fastwebsockets::OpCode;
 use fastwebsockets::WebSocketError;
 use http_body_util::Empty;
 use hyper::body::Bytes;
 use hyper::body::Incoming;
-use hyper::header::SEC_WEBSOCKET_EXTENSIONS;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::Request;
 use hyper::Response;
-use hyper::StatusCode;
 use tokio::net::TcpListener;
-use ws_pmd::EncoderConfig;
-use ws_pmd::PmdComposition;
-use ws_pmd::ServerConfig;
-use ws_pmd::ServerHandshake;
 
-// Autobahn case 13.7.18 sends a message of roughly 131 MB once inflated, above
-// the 64 MiB default. Raised rather than removed, so the cases that test the
-// over-size refusal still have a ceiling to hit.
-const MAX_MESSAGE_SIZE: usize = 256 << 20;
-
-async fn handle_client(
-  fut: upgrade::UpgradeFut,
-  compressed: bool,
-) -> Result<(), WebSocketError> {
-  let mut ws = fut.await?;
-  ws.set_max_message_size(MAX_MESSAGE_SIZE);
-  let mut ws = FragmentCollector::new(ws);
+async fn handle_client(fut: upgrade::UpgradeFut) -> Result<(), WebSocketError> {
+  let mut ws = fastwebsockets::FragmentCollector::new(fut.await?);
 
   loop {
     let frame = ws.read_frame().await?;
     match frame.opcode {
       OpCode::Close => break,
       OpCode::Text | OpCode::Binary => {
-        // Echoing compressed is what puts the encoder under test; without a
-        // negotiated agreement the same echo has to stay plain.
-        if compressed {
-          ws.begin_compressed_message(frame.opcode)?
-            .write_final_fragment(&frame.payload)
-            .await?;
-        } else {
-          ws.write_frame(frame).await?;
-        }
+        ws.write_frame(frame).await?;
       }
       _ => {}
     }
@@ -68,47 +43,10 @@ async fn handle_client(
 async fn server_upgrade(
   mut req: Request<Incoming>,
 ) -> Result<Response<Empty<Bytes>>, WebSocketError> {
-  // Read the offer before `upgrade` borrows the request. A malformed
-  // `Sec-WebSocket-Extensions` field is not a decline: RFC 6455 section 9.1
-  // puts a MUST on the recipient, so the opening handshake fails.
-  let Ok(offered) = ServerHandshake::accept(ServerConfig::new(), req.headers())
-  else {
-    return Ok(
-      Response::builder()
-        .status(StatusCode::BAD_REQUEST)
-        .body(Empty::new())
-        .expect("bug: failed to build response"),
-    );
-  };
-
-  let (mut response, fut) = upgrade::upgrade(&mut req)?;
-
-  let negotiated = match offered {
-    Some(handshake) => {
-      response
-        .headers_mut()
-        .insert(SEC_WEBSOCKET_EXTENSIONS, handshake.value().clone());
-      // Committed against the headers actually being sent, not the ones
-      // proposed. Nothing else writes this field, so a mismatch is a bug here.
-      handshake
-        .finish(response.headers(), PmdComposition::Compatible)
-        .expect("bug: response altered the selection this handshake proposed")
-    }
-    None => None,
-  };
-
-  let compressed = negotiated.is_some();
-  let fut = match negotiated {
-    Some(negotiated) => {
-      fut.with_permessage_deflate(negotiated, EncoderConfig::new())
-    }
-    None => fut,
-  };
+  let (response, fut) = upgrade::upgrade(&mut req)?;
 
   tokio::task::spawn(async move {
-    if let Err(e) =
-      tokio::task::unconstrained(handle_client(fut, compressed)).await
-    {
+    if let Err(e) = tokio::task::unconstrained(handle_client(fut)).await {
       eprintln!("Error in websocket connection: {}", e);
     }
   });
