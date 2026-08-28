@@ -1687,3 +1687,86 @@ async fn an_automatic_pong_does_not_escape_the_terminal_state() {
     "no pong, and nothing else either"
   );
 }
+
+/// The Pong row's sibling. `read_frame` takes the obligated send before it
+/// looks at the frame it read, so an automatic Close reply is refused the same
+/// way -- and this is the arm where no Close has been sent yet, which is the
+/// condition the obligation is behind.
+#[tokio::test]
+async fn an_automatic_close_does_not_escape_the_terminal_state() {
+  let (_client, server) = agree();
+  let (mut peer, stream) = tokio::io::duplex(1 << 16);
+  let mut ws = WebSocket::after_handshake_with_permessage_deflate(
+    stream,
+    Role::Server,
+    server,
+    EncoderConfig::new(),
+  );
+
+  drop(
+    ws.begin_compressed_message(OpCode::Text)
+      .expect("the extension is negotiated"),
+  );
+  tokio::io::AsyncWriteExt::write_all(
+    &mut peer,
+    &raw_frame(false, CLOSE, [1, 2, 3, 4], &[0x03, 0xe8]),
+  )
+  .await
+  .expect("the socket accepts it");
+
+  let refused = timeout(Duration::from_millis(200), ws.read_frame())
+    .await
+    .expect("the read path must refuse rather than answer the close");
+  assert!(matches!(
+    refused,
+    Err(WebSocketError::UnfinishedCompressedMessage)
+  ));
+  assert!(
+    captured(&mut peer).await.is_empty(),
+    "no close reply, and nothing else either"
+  );
+}
+
+/// The other arm, and the one the public doc's positive rests on: once this side
+/// has sent a Close, the obligated reply is skipped rather than attempted, so a
+/// connection with no write route left still reads the peer's Close. A caller
+/// who dropped the socket on the terminal error would never see it.
+#[tokio::test]
+async fn a_terminal_connection_still_reads_the_peers_close() {
+  let (mut peer, mut ws) = socket(Role::Server);
+
+  // Close through the open writer: sets `closed` and leaves the message
+  // unresolved, which is the only way to reach both at once.
+  let refused = ws
+    .begin_compressed_message(OpCode::Text)
+    .expect("the extension is negotiated")
+    .write_non_final_fragment(b"opened")
+    .await
+    .expect("the socket accepts it")
+    .write_control_frame(Frame::close(1000, b""))
+    .await
+    .expect("a Close is a control frame")
+    .write_final_fragment(b"never sent")
+    .await;
+  assert!(matches!(refused, Err(WebSocketError::ConnectionClosed)));
+
+  tokio::io::AsyncWriteExt::write_all(
+    &mut peer,
+    &raw_frame(false, CLOSE, [4, 3, 2, 1], &[0x03, 0xe8]),
+  )
+  .await
+  .expect("the socket accepts it");
+
+  let frame = timeout(Duration::from_millis(200), ws.read_frame())
+    .await
+    .expect("the read returns rather than hanging")
+    .expect("and it succeeds, because the reply was skipped not attempted");
+  assert_eq!(frame.opcode, OpCode::Close);
+
+  let wire = frames(&captured(&mut peer).await);
+  assert_eq!(
+    wire.iter().map(|frame| frame.opcode).collect::<Vec<_>>(),
+    vec![TEXT, CLOSE],
+    "only the fragment and our own earlier close -- no reply was sent"
+  );
+}
