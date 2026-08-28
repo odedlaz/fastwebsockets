@@ -50,7 +50,10 @@ hyper = { version = "1", features = [
 pin-project = { version = "1.0.8", optional = true }
 base64 = { version = "0.22.0", optional = true }
 sha1 = { version = "0.10.5", optional = true }
-ws-pmd = { version = "0.1.0", path = "../ws-pmd-rs", optional = true }
+# Transitional pin to the pushed ws-pmd commit, so the gate resolves one exact
+# tree instead of whatever the default branch holds. Drop `git`/`rev` and keep
+# `version` once ws-pmd 0.1.0 is on crates.io.
+ws-pmd = { version = "0.1.0", git = "https://github.com/odedlaz/ws-pmd-rs.git", rev = "edb2364f727736928c6730fd259e1b6d63c7a451", optional = true }
 utf-8 = "0.7.5"
 rand = "0.9.3"
 thiserror = "1.0.40"
