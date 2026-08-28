@@ -65,6 +65,12 @@ GRADED_OK = "OK"
 # Comfortably above the measured ~4 min emulated run for this 216-case spec. A
 # slow run is not a hang; an unbounded one is indistinguishable from a wedge.
 RUN_TIMEOUT_S = 30 * 60
+# Cleanup also runs from a signal handler, where an unbounded Docker call holds
+# the process open past the signal it exists to honour.
+CLEANUP_TIMEOUT_S = 60
+# Diagnostics are retained, so they are bounded at the source: an unbounded
+# capture of a 30-minute run is held in the process that has to survive it.
+DIAG_TAIL_BYTES = 8192
 
 
 class DriverError(Exception):
@@ -96,9 +102,28 @@ def sha256_file(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
+def tail_bytes(path, limit=DIAG_TAIL_BYTES):
+    """The last `limit` bytes of a diagnostic stream, decoded leniently.
+
+    Bounding at the read rather than the write keeps the whole stream on disk
+    for the archive while what the envelope and the console carry stays fixed.
+    """
+    if not pathlib.Path(path).exists():
+        return ""
+    with pathlib.Path(path).open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        start = max(0, handle.tell() - limit)
+        handle.seek(start)
+        return handle.read().decode("utf-8", "replace")
+
+
 # ------------------------------------------------------------------- ownership
 
-_owned = {"container": None, "server": None}
+# A container's name is free from the instant the container exits, so a name
+# owns nothing: whoever takes it next inherits our `docker rm -f`. The id names
+# one object for its whole life, and is recorded only once creation returns it.
+_owned = {"container_id": None, "server": None, "stage": None}
+_cleanup_failures = []
 
 
 def cleanup():
@@ -111,13 +136,65 @@ def cleanup():
         except subprocess.TimeoutExpired:
             server.kill()
             server.wait(timeout=10)
-    name = _owned.get("container")
-    if name:
-        run(["docker", "rm", "-f", name])
+    cid = _owned.get("container_id")
+    if not cid:
+        return
+    try:
+        removed = run(["docker", "rm", "-f", cid], timeout=CLEANUP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _cleanup_failures.append("docker rm -f %s exceeded %ds"
+                                 % (cid[:12], CLEANUP_TIMEOUT_S))
+        return
+    if removed.returncode != 0:
+        _cleanup_failures.append(
+            "docker rm -f %s exited %d: %s"
+            % (cid[:12], removed.returncode, removed.stderr.strip()[:300]))
+        return
+    # `docker rm -f` exits 0 for an id it never found, so its status answers
+    # "did the CLI run", not "is the container gone". Only a probe answers the
+    # second, and this is the one caller that knows which id to ask about.
+    try:
+        left = run(["docker", "ps", "-a", "--filter", "id=%s" % cid,
+                    "--format", "{{.ID}}"], timeout=CLEANUP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _cleanup_failures.append("absence probe for %s exceeded %ds"
+                                 % (cid[:12], CLEANUP_TIMEOUT_S))
+        return
+    if left.returncode != 0:
+        _cleanup_failures.append(
+            "absence probe for %s exited %d: %s"
+            % (cid[:12], left.returncode, left.stderr.strip()[:300]))
+        return
+    if left.stdout.strip():
+        _cleanup_failures.append("container %s survived its removal"
+                                 % cid[:12])
+        return
+    _owned["container_id"] = None
+
+
+def drop_stage():
+    """Remove the run's staging directory, reporting a failure rather than
+    swallowing it: it holds the spec bytes the run was graded against.
+
+    Registered separately from `cleanup` and, by atexit's LIFO order, after it:
+    the staged streams have to outlive the processes writing them and the copy
+    that retains them with the report.
+    """
+    stage = _owned.get("stage")
+    if stage is None or not stage.exists():
+        return
+    try:
+        shutil.rmtree(stage)
+    except OSError as exc:
+        _cleanup_failures.append("stage %s: %s" % (stage, exc))
+        return
+    _owned["stage"] = None
 
 
 def _on_signal(signum, _frame):
     cleanup()
+    for failure in _cleanup_failures:
+        print("cleanup: " + failure)
     # 128+n is the shell's convention for death by signal; preserve it rather
     # than reporting a clean exit for a run that was killed.
     sys.exit(128 + signum)
@@ -125,19 +202,57 @@ def _on_signal(signum, _frame):
 
 def install_cleanup():
     """Called by main(), never at import: loading this file must not touch Docker."""
+    atexit.register(drop_stage)
     atexit.register(cleanup)
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
 
 
+def create_container(flags, command, what):
+    """Create a container, then own its id -- in that order.
+
+    Nothing is owned before it exists, and what is owned is the id rather than
+    the name. Neither call passes `--rm`, so the id stays valid until cleanup
+    removes it; under `--rm` the name comes free at container exit and whoever
+    takes it next inherits our removal.
+    """
+    created = run(["docker", "create"] + flags + [IMAGE] + command)
+    if created.returncode != 0:
+        raise DriverError("%s: docker create exited %d: %s"
+                          % (what, created.returncode,
+                             created.stderr.strip()[:500]))
+    cid = created.stdout.strip()
+    if not cid:
+        raise DriverError("%s: docker create returned no container id" % what)
+    _owned["container_id"] = cid
+    return cid
+
+
 # ------------------------------------------------------------------ the oracle
 
-def read_spec():
-    """Validate the committed spec's execution contract, then return its text."""
+def stage_spec(stage_dir):
+    """Copy the committed spec once; everything downstream reads that copy.
+
+    The contract check, the digest, the manifest enumeration and the tester's
+    own mount all consume these bytes. Re-reading SPEC at each step would let a
+    tree move between any two of them validate one file and run another.
+    """
     if not SPEC.exists():
         raise DriverError("no committed spec at %s" % SPEC)
-    text = SPEC.read_text()
-    spec = json.loads(text)
+    spec_bytes = SPEC.read_bytes()
+    digest = hashlib.sha256(spec_bytes).hexdigest()
+    staged = stage_dir / "fuzzingclient.json"
+    staged.write_bytes(spec_bytes)
+    staged_digest = sha256_file(staged)
+    if staged_digest != digest:
+        raise DriverError("staged spec hashes %s, source %s"
+                          % (staged_digest, digest))
+    return staged, spec_bytes, digest
+
+
+def read_spec(spec_bytes):
+    """Validate the staged spec's execution contract."""
+    spec = json.loads(spec_bytes)
     servers = spec.get("servers") or []
     if len(servers) != 1:
         raise DriverError("spec must name exactly one server, found %d"
@@ -152,10 +267,9 @@ def read_spec():
             % (got, want))
     print("spec contract: agent %s, url %s, outdir %s, cases %s, no exclusions"
           % (AGENT, EXPECT_URL, EXPECT_OUTDIR, ",".join(EXPECT_CASES)))
-    return text
 
 
-def freeze_manifest():
+def freeze_manifest(staged_spec):
     """Ordered expected-ID manifest, read from the image and checksummed.
 
     Uses `CaseSet.parseSpecCases`, the same selection `wstest` runs, so the
@@ -172,7 +286,7 @@ def freeze_manifest():
         "print('\\n'.join(cs.parseSpecCases(spec)))\n"
     )
     out = probe(["docker", "run", "--rm", "--network", "none",
-                 "-v", "%s:/spec.json:ro" % SPEC,
+                 "-v", "%s:/spec.json:ro" % staged_spec,
                  "--entrypoint", "python2", IMAGE, "-c", script],
                 "manifest: image enumeration")
     ids = [ln.strip() for ln in out.splitlines() if ln.strip()]
@@ -206,7 +320,7 @@ def freeze_manifest():
     return ids, digest
 
 
-def check_oracle(manifest_digest, spec_digest):
+def check_oracle(manifest_digest, spec_digest, manifest_ids):
     """Compare the derived manifest to the committed expectation.
 
     The manifest is a function of (image, spec). Retaining its digest in the
@@ -216,8 +330,30 @@ def check_oracle(manifest_digest, spec_digest):
     if not ORACLE.exists():
         raise DriverError("no committed oracle at %s" % ORACLE)
     want = json.loads(ORACLE.read_text())
+    missing = [key for key in ("image", "manifest_ids", "manifest_sha256",
+                               "spec_sha256") if key not in want]
+    if missing:
+        raise DriverError("oracle %s is missing %s"
+                          % (ORACLE.name, ", ".join(missing)))
     if manifest_digest == want["manifest_sha256"]:
-        print("manifest oracle: matches %s" % ORACLE.name)
+        # A matching output is not agreement if the inputs it was recorded
+        # against have since moved: the file would go stale silently, still
+        # reporting a match, which is the failure it exists to prevent.
+        stale = []
+        if want["image"] != IMAGE:
+            stale.append("image %s -> %s" % (want["image"], IMAGE))
+        if want["spec_sha256"] != spec_digest:
+            stale.append("spec %s -> %s" % (want["spec_sha256"][:16],
+                                            spec_digest[:16]))
+        if want["manifest_ids"] != manifest_ids:
+            stale.append("id count %r -> %d" % (want["manifest_ids"],
+                                                manifest_ids))
+        if stale:
+            raise DriverError(
+                "oracle %s carries the derived digest but not the inputs it "
+                "was derived from: %s" % (ORACLE.name, "; ".join(stale)))
+        print("manifest oracle: %s agrees on image, spec, id count and digest"
+              % ORACLE.name)
         return
     moved = []
     if spec_digest != want["spec_sha256"]:
@@ -447,14 +583,14 @@ def selftest(manifest):
 def _timeout_row():
     name = "%s-timeout-control" % CONTAINER
     # The already-pinned tester image, so the control adds no unpinned input.
-    proc = subprocess.Popen(
-        ["docker", "run", "--name", name, "--rm", "--network", "none",
-         "--entrypoint", "sleep", IMAGE, "60"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _owned["container"] = name
+    cid = create_container(["--name", name, "--network", "none",
+                            "--entrypoint", "sleep"], ["60"], "row 9")
+    proc = subprocess.Popen(["docker", "start", "--attach", cid],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
     running = False
     for _ in range(150):
-        state = run(["docker", "inspect", "-f", "{{.State.Running}}", name])
+        state = run(["docker", "inspect", "-f", "{{.State.Running}}", cid])
         if state.returncode == 0 and state.stdout.strip() == "true":
             running = True
             break
@@ -465,18 +601,24 @@ def _timeout_row():
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             hit = True
+    failures_before = len(_cleanup_failures)
     cleanup()
-    _owned["container"] = None
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         proc.kill()
-    left = run(["docker", "ps", "-a", "--filter", "name=%s" % name,
-                "--format", "{{.Names}}"]).stdout.strip()
+    # Checked, and by id: an unchecked probe reports the same empty stdout for
+    # "no such container" as for a Docker that failed to answer at all.
+    left = probe(["docker", "ps", "-a", "--filter", "id=%s" % cid,
+                  "--format", "{{.ID}}"], "row 9: absence").strip()
+    failures = _cleanup_failures[failures_before:]
+    removed = not left and not failures
     print("  [9] wall bound              -> %s; container reached running: %s; "
           "removed after: %s"
-          % ("FAIL(correct)" if hit else "PASS(WRONG)", running, not left))
-    return hit and running and not left
+          % ("FAIL(correct)" if hit else "PASS(WRONG)", running, removed))
+    for failure in failures:
+        print("      cleanup failure: " + failure)
+    return hit and running and removed
 
 
 # ------------------------------------------------------------------------ main
@@ -508,24 +650,34 @@ def require_same_tip(label, head0):
 
 def main():
     install_cleanup()
-    spec_text = read_spec()
-    spec_digest = sha256_file(SPEC)
+    selftest_only = "--selftest-only" in sys.argv
+
+    head, dirty = None, ""
+    if not selftest_only:
+        # The tip is bound before any input is read. Validating the spec first
+        # leaves a window in which a clean tree move has commit A's spec
+        # checked and commit B's tip attributed to the run that follows.
+        head, dirty = git_state("preflight")
+        print("tip under test: %s" % head)
+        if dirty.strip():
+            raise DriverError("refusing to grade a dirty worktree -- a result has to "
+                              "name a commit, and these files are in no commit:\n" + dirty)
+        print("worktree: clean\n")
+
+    stage = WORKTREE / "target" / CONTAINER
+    stage.mkdir(parents=True, exist_ok=True)
+    _owned["stage"] = stage
+    staged_spec, spec_bytes, spec_digest = stage_spec(stage)
+    read_spec(spec_bytes)
     print("example: %s (not overridable)\nspec:    %s\n  sha256 %s"
           % (EXAMPLE, SPEC, spec_digest))
 
-    manifest, digest = freeze_manifest()
-    check_oracle(digest, spec_digest)
+    manifest, digest = freeze_manifest(staged_spec)
+    check_oracle(digest, spec_digest, len(manifest))
 
-    if "--selftest-only" in sys.argv:
+    if selftest_only:
         selftest(manifest)
         return 0
-
-    head, dirty = git_state("preflight")
-    print("tip under test: %s" % head)
-    if dirty.strip():
-        raise DriverError("refusing to grade a dirty worktree -- a result has to "
-                          "name a commit, and these files are in no commit:\n" + dirty)
-    print("worktree: clean\n")
 
     # Validation must not mutate Docker state: this refuses, it does not remove.
     existing = probe(["docker", "ps", "-a", "--filter", "name=%s" % CONTAINER,
@@ -551,8 +703,12 @@ def main():
 
     if REPORT.parent.exists():
         shutil.rmtree(REPORT.parent)
-    server = subprocess.Popen([str(binary)], stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL)
+    # To files, not DEVNULL: a run whose only account of a failure is "the
+    # server died" discards the one stream that would say why.
+    server_out, server_err = stage / "echo-server.out", stage / "echo-server.err"
+    server_out_fh, server_err_fh = server_out.open("wb"), server_err.open("wb")
+    server = subprocess.Popen([str(binary)], stdout=server_out_fh,
+                              stderr=server_err_fh)
     _owned["server"] = server
     for _ in range(50):
         if not port_free():
@@ -566,22 +722,28 @@ def main():
     started = time.time()
     timed_out = False
     tester = None
-    _owned["container"] = CONTAINER
+    tester_out, tester_err = stage / "tester.out", stage / "tester.err"
+    cid = create_container(
+        ["--name", CONTAINER,
+         "-v", "%s:/fuzzingclient.json:ro" % staged_spec,
+         "-v", "%s/reports:/reports" % AUTOBAHN,
+         "--net=host"],
+        ["wstest", "-m", "fuzzingclient", "-s", "fuzzingclient.json"],
+        "tester")
     try:
-        tester = run([
-            "docker", "run", "--name", CONTAINER,
-            "-v", "%s:/fuzzingclient.json:ro" % SPEC,
-            "-v", "%s/reports:/reports" % AUTOBAHN,
-            "--net=host", "--rm", IMAGE,
-            "wstest", "-m", "fuzzingclient", "-s", "fuzzingclient.json",
-        ], cwd=str(AUTOBAHN), timeout=RUN_TIMEOUT_S)
+        with tester_out.open("wb") as out, tester_err.open("wb") as err:
+            tester = subprocess.run(["docker", "start", "--attach", cid],
+                                    cwd=str(AUTOBAHN), stdout=out, stderr=err,
+                                    timeout=RUN_TIMEOUT_S)
         print("tester exit=%d, wall %.1f min"
               % (tester.returncode, (time.time() - started) / 60))
-        if tester.stderr.strip():
-            print("tester stderr (tail):\n" + tester.stderr[-2000:])
     except subprocess.TimeoutExpired:
         timed_out = True
         print("TIMEOUT: tester exceeded the %d-minute bound" % (RUN_TIMEOUT_S // 60))
+    tester_err_tail = tail_bytes(tester_err)
+    if tester_err_tail.strip():
+        print("tester stderr (last %d bytes):\n%s"
+              % (DIAG_TAIL_BYTES, tester_err_tail))
     require_same_tip("after tester", head)
 
     # Observe the server before cleanup terminates it: sampling afterwards can
@@ -589,19 +751,32 @@ def main():
     server_alive = server.poll() is None
     print("\n=== cleanup ===")
     print("echo child alive before cleanup: %s" % server_alive)
+    failures_before = len(_cleanup_failures)
     cleanup()
-    _owned["container"] = None
-    left = probe(["docker", "ps", "-a", "--filter", "name=%s" % CONTAINER,
-                  "--format", "{{.Names}}"], "cleanup: container").strip()
+    server_out_fh.close()
+    server_err_fh.close()
+    left = probe(["docker", "ps", "-a", "--filter", "id=%s" % cid,
+                  "--format", "{{.ID}}"], "cleanup: container").strip()
     free = port_free()
+    cleanup_failures = _cleanup_failures[failures_before:]
+    for failure in cleanup_failures:
+        print("cleanup failure: " + failure)
     print("container remaining: %s" % (left or "none"))
     print("port %d free: %s" % (PORT, free))
     server_stopped = server.poll() is not None
     print("echo child stopped after cleanup: %s" % server_stopped)
-    clean = server_alive and server_stopped and (not left) and free
+    clean = (server_alive and server_stopped and (not left) and free
+             and not cleanup_failures)
     if not clean:
         print("FAIL: the echo server died mid-run, or cleanup left a resource")
     require_same_tip("after cleanup", head)
+
+    diagnostics = REPORT.parent / "diagnostics"
+    diagnostics.mkdir(parents=True, exist_ok=True)
+    for stream in (server_out, server_err, tester_out, tester_err):
+        if stream.exists():
+            shutil.copy2(stream, diagnostics / stream.name)
+    print("diagnostics retained: %s" % diagnostics)
 
     print("\n=== grading (manifest sha256 %s) ===" % digest)
     if timed_out:
@@ -612,11 +787,23 @@ def main():
         print(line)
     print("\ntester exit: %d" % (tester.returncode if tester else -1))
     print("index completion: %d entries" % len(entries))
-    verdict = ok and clean and tester is not None and tester.returncode == 0
+    # Read the final state before the verdict rather than beside it. Recorded
+    # after the fact, an unequal tip or a dirty tree reaches the envelope as a
+    # field nothing consulted, next to a GREEN the same envelope asserts.
+    tip_after, dirty_after = git_state("envelope")
+    tip_stable = tip_after == head
+    clean_both = not dirty.strip() and not dirty_after.strip()
+    if not tip_stable:
+        print("FAIL: tip moved %s -> %s after cleanup" % (head, tip_after))
+    if not clean_both:
+        print("FAIL: worktree is dirty at the envelope:\n" + dirty_after)
+    verdict = (ok and clean and tip_stable and clean_both
+               and tester is not None and tester.returncode == 0)
     envelope = {
         "tip_before": head,
-        "tip_after": git_state("envelope")[0],
-        "worktree_clean_before_and_after": True,
+        "tip_after": tip_after,
+        "tip_stable": tip_stable,
+        "worktree_clean_before_and_after": clean_both,
         "example": EXAMPLE,
         "image": IMAGE,
         "spec": str(SPEC),
@@ -630,6 +817,12 @@ def main():
         "entries": len(entries),
         "server_alive_before_cleanup": server_alive,
         "server_stopped_after_cleanup": server_stopped,
+        "server_exit": server.returncode,
+        "server_stdout_tail": tail_bytes(server_out),
+        "server_stderr_tail": tail_bytes(server_err),
+        "tester_stdout_tail": tail_bytes(tester_out),
+        "tester_stderr_tail": tester_err_tail,
+        "cleanup_failures": cleanup_failures,
         "cleanup_clean": clean,
         "verdict": "GREEN" if verdict else "NOT GREEN",
     }
