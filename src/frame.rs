@@ -266,6 +266,13 @@ impl<'f> Frame<'f> {
   /// This method panics if the head buffer is not at least n-bytes long, where n is the size of the length field (0, 2, 4, or 10)
   pub fn fmt_head(&mut self, head: &mut [u8]) -> usize {
     head[0] = (self.fin as u8) << 7 | (self.opcode as u8);
+    // RFC 7692 section 6 gives RSV1 to the first frame of a compressed message.
+    // Nothing public sets the bit: it arrives from the wire, or the compressed
+    // writer sets it from its own typestate position.
+    #[cfg(feature = "permessage-deflate")]
+    if self.rsv1 {
+      head[0] |= 0b0100_0000;
+    }
 
     let len = self.payload.len();
     let size = if len < 126 {

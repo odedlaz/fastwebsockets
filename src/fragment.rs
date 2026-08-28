@@ -140,6 +140,18 @@ impl<'f, S> FragmentCollector<S> {
     Ok(())
   }
 
+  /// See `WebSocket::begin_compressed_message`.
+  #[cfg(feature = "permessage-deflate")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "permessage-deflate")))]
+  pub fn begin_compressed_message(
+    &mut self,
+    opcode: OpCode,
+  ) -> Result<crate::CompressedMessageWriter<'_, S>, WebSocketError> {
+    self
+      .write_half
+      .begin_compressed_message(&mut self.stream, opcode)
+  }
+
   /// Consumes the `FragmentCollector` and returns the underlying stream.
   #[inline]
   pub fn into_inner(self) -> S {

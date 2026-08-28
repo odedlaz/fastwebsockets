@@ -92,6 +92,22 @@ webpki-roots = "1.0"
 bytes = "1.4.0"
 axum = "0.8.1"
 
+# The independent inflater the compressed-write rows check against, so a message
+# is not read back by the same crate that produced it.
+#
+# `rust_backend` is named because a dev-dependency is compiled in every arm,
+# including the ones without `permessage-deflate` -- where `ws-pmd` is absent
+# from the graph and nothing else would select a backend, so `flate2` would
+# `compile_error!` and take the feature-off test run with it. It is a floor
+# rather than a choice: `flate2` prefers any zlib backend over this one, so
+# whenever `ws-pmd` forwards `zlib-rs` or `zlib` the single `flate2` in the
+# graph is built that way and the oracle is the same implementation as the
+# encoder it is checking.
+[dev-dependencies.flate2]
+version = "1.0.31"
+default-features = false
+features = ["rust_backend"]
+
 [[test]]
 name = "upgrade"
 path = "tests/upgrade.rs"
@@ -116,6 +132,11 @@ required-features = ["permessage-deflate", "unstable-split"]
 name = "permessage_deflate_read"
 path = "tests/permessage_deflate_read.rs"
 required-features = ["permessage-deflate"]
+
+[[test]]
+name = "permessage_deflate_write"
+path = "tests/permessage_deflate_write.rs"
+required-features = ["permessage-deflate", "unstable-split"]
 
 [[bench]]
 name = "unmask"

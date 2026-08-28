@@ -73,8 +73,40 @@
 //! }
 //! ```
 //!
-//! _permessage-deflate: incoming messages are decompressed, outgoing are not
-//! compressed yet._
+//! ## permessage-deflate
+//!
+//! Enable the `permessage-deflate` feature and build the connection with
+//! [`WebSocket::after_handshake_with_permessage_deflate`]. Incoming compressed
+//! messages are decompressed before the application sees them.
+//!
+//! Outgoing messages are compressed one at a time, and only when asked:
+//! [`WebSocket::write_frame`] stays a plain-frame API. The application chooses
+//! where the fragments fall and hands over the bytes; fastwebsockets chooses
+//! opcodes, FIN, RSV1 and masking.
+//!
+//! ```
+//! use fastwebsockets::{OpCode, WebSocket, WebSocketError};
+//! use tokio::net::TcpStream;
+//!
+//! # #[cfg(feature = "permessage-deflate")]
+//! async fn send(ws: &mut WebSocket<TcpStream>) -> Result<(), WebSocketError> {
+//!   ws.begin_compressed_message(OpCode::Text)?
+//!     .write_non_final_fragment(b"the first half ")
+//!     .await?
+//!     .write_final_fragment(b"and the second")
+//!     .await
+//! }
+//! ```
+//!
+//! Each fragment boundary costs a sync flush, so many small fragments compress
+//! worse than one message would. The reason to fragment is a payload you do not
+//! hold in full, not a payload that is large.
+//!
+//! An empty non-final fragment is a boundary the application declared, and it
+//! still puts a frame on the wire.
+//!
+//! A message that is begun and never finished is terminal for the writer: see
+//! [`CompressedMessageWriter`].
 //!
 //! ## HTTP Upgrades
 //!
@@ -152,6 +184,10 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod close;
+/// Writing a compressed message one fragment at a time.
+#[cfg(feature = "permessage-deflate")]
+#[cfg_attr(docsrs, doc(cfg(feature = "permessage-deflate")))]
+pub mod compress;
 mod error;
 mod fragment;
 mod frame;
@@ -189,6 +225,8 @@ use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 
 pub use crate::close::CloseCode;
+#[cfg(feature = "permessage-deflate")]
+pub use crate::compress::CompressedMessageWriter;
 pub use crate::error::WebSocketError;
 pub use crate::fragment::FragmentCollector;
 #[cfg(feature = "unstable-split")]
@@ -211,10 +249,16 @@ pub(crate) struct WriteHalf {
   auto_apply_mask: bool,
   writev_threshold: usize,
   write_buffer: Vec<u8>,
-  // Installed for the write path; nothing consults it yet.
-  #[allow(dead_code)]
   #[cfg(feature = "permessage-deflate")]
   encoder: Option<Encoder>,
+  /// A compressed message was begun and has not finished.
+  ///
+  /// The codec poisons itself on an unresolved candidate, but only a caller
+  /// that enters the encoder ever sees that: plain frames, control frames and
+  /// `flush` never touch it. This is the bit those routes read, and it is
+  /// deliberately not `closed` -- see `WebSocketError::UnfinishedCompressedMessage`.
+  #[cfg(feature = "permessage-deflate")]
+  unresolved_compressed: bool,
 }
 
 pub(crate) struct ReadHalf {
@@ -410,7 +454,20 @@ impl<'f, S> WebSocketWrite<S> {
   where
     S: AsyncWrite + Unpin,
   {
+    self.write_half.writable()?;
     flush(&mut self.stream).await
+  }
+
+  /// See [`WebSocket::begin_compressed_message`].
+  #[cfg(feature = "permessage-deflate")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "permessage-deflate")))]
+  pub fn begin_compressed_message(
+    &mut self,
+    opcode: OpCode,
+  ) -> Result<CompressedMessageWriter<'_, S>, WebSocketError> {
+    self
+      .write_half
+      .begin_compressed_message(&mut self.stream, opcode)
   }
 }
 
@@ -464,7 +521,9 @@ impl<'f, S> WebSocket<S> {
   /// permessage-deflate extension.
   ///
   /// Incoming compressed messages are decompressed before the caller sees them.
-  /// Outgoing messages are not compressed yet.
+  /// Outgoing ones are compressed only through
+  /// [`begin_compressed_message`](Self::begin_compressed_message);
+  /// [`write_frame`](Self::write_frame) stays plain.
   ///
   /// `negotiated` is consumed: it mints one encoder and one decoder, which move
   /// into the write and read halves.
@@ -590,6 +649,11 @@ impl<'f, S> WebSocket<S> {
 
   /// Writes a frame to the stream.
   ///
+  /// The payload goes out as given. With permessage-deflate negotiated this is
+  /// still true -- the extension is per message, and
+  /// [`begin_compressed_message`](Self::begin_compressed_message) is the route
+  /// that compresses one.
+  ///
   /// # Example
   ///
   /// ```
@@ -621,10 +685,44 @@ impl<'f, S> WebSocket<S> {
   /// if the underlying stream is buffered (i.e: TlsStream<TcpStream>), it is needed to call flush
   /// to be sure that the written frame are correctly pushed down to the bottom stream/channel.
   ///
+  /// Begins a compressed message, written one fragment at a time.
+  ///
+  /// The returned writer owns this connection's compressor until the message
+  /// ends, so it is the only write route while it lives -- and if it is dropped
+  /// without a final fragment, every route stays unavailable for good. See
+  /// [`CompressedMessageWriter`].
+  ///
+  /// Compression is per message, not per connection: negotiating
+  /// permessage-deflate does not make [`write_frame`](Self::write_frame)
+  /// compress anything, and this is the only route that compresses.
+  ///
+  /// `opcode` names the message and must be [`OpCode::Text`] or
+  /// [`OpCode::Binary`]. Continuation opcodes, FIN and RSV1 belong to the
+  /// writer.
+  ///
+  /// # Errors
+  ///
+  /// [`WebSocketError::PermessageDeflateNotNegotiated`] without an encoder,
+  /// [`WebSocketError::InvalidValue`] for any other opcode, and
+  /// [`WebSocketError::ConnectionClosed`] once a Close frame has been sent.
+  /// None of the three touches the stream or the compressor, so the connection
+  /// is exactly as usable afterwards as it was before.
+  #[cfg(feature = "permessage-deflate")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "permessage-deflate")))]
+  pub fn begin_compressed_message(
+    &mut self,
+    opcode: OpCode,
+  ) -> Result<CompressedMessageWriter<'_, S>, WebSocketError> {
+    self
+      .write_half
+      .begin_compressed_message(&mut self.stream, opcode)
+  }
+
   pub async fn flush(&mut self) -> Result<(), WebSocketError>
   where
     S: AsyncWrite + Unpin,
   {
+    self.write_half.writable()?;
     flush(&mut self.stream).await
   }
 
@@ -994,6 +1092,8 @@ impl WriteHalf {
       write_buffer: Vec::with_capacity(2),
       #[cfg(feature = "permessage-deflate")]
       encoder: None,
+      #[cfg(feature = "permessage-deflate")]
+      unresolved_compressed: false,
     }
   }
 
@@ -1009,10 +1109,69 @@ impl WriteHalf {
   }
 
   /// Writes a frame to the provided stream.
-  pub async fn write_frame<'a, S>(
-    &'a mut self,
+  pub async fn write_frame<S>(
+    &mut self,
     stream: &mut S,
-    mut frame: Frame<'a>,
+    frame: Frame<'_>,
+  ) -> Result<(), WebSocketError>
+  where
+    S: AsyncWrite + Unpin,
+  {
+    self.writable()?;
+    self.serializer().write_frame(stream, frame).await
+  }
+
+  /// Everything serialization touches, borrowed field by field.
+  ///
+  /// The compressed writer holds `encoder` for as long as its message is open,
+  /// so the funnel cannot take `&mut self`. Splitting the borrow is what lets
+  /// both callers share one serializer instead of growing a second one.
+  fn serializer(&mut self) -> Serializer<'_> {
+    Serializer {
+      role: self.role,
+      vectored: self.vectored,
+      auto_apply_mask: self.auto_apply_mask,
+      writev_threshold: self.writev_threshold,
+      closed: &mut self.closed,
+      write_buffer: &mut self.write_buffer,
+    }
+  }
+
+  /// Whether any output route may run.
+  #[cfg(feature = "permessage-deflate")]
+  fn writable(&self) -> Result<(), WebSocketError> {
+    if self.unresolved_compressed {
+      return Err(WebSocketError::UnfinishedCompressedMessage);
+    }
+    Ok(())
+  }
+
+  #[cfg(not(feature = "permessage-deflate"))]
+  #[allow(clippy::unnecessary_wraps)]
+  fn writable(&self) -> Result<(), WebSocketError> {
+    Ok(())
+  }
+}
+
+/// The one write funnel: masking, close bookkeeping, and the vectored/buffered
+/// choice, for ordinary frames and compressed fragments alike.
+struct Serializer<'a> {
+  role: Role,
+  vectored: bool,
+  auto_apply_mask: bool,
+  writev_threshold: usize,
+  closed: &'a mut bool,
+  write_buffer: &'a mut Vec<u8>,
+}
+
+impl Serializer<'_> {
+  /// `frame`'s payload lifetime is its own, so a caller can hand over a frame
+  /// borrowing bytes it still owns -- a prepared fragment, masked in place here
+  /// and committed by the caller once this returns success.
+  async fn write_frame<S>(
+    &mut self,
+    stream: &mut S,
+    mut frame: Frame<'_>,
   ) -> Result<(), WebSocketError>
   where
     S: AsyncWrite + Unpin,
@@ -1021,7 +1180,7 @@ impl WriteHalf {
       frame.mask();
     }
 
-    if self.closed {
+    if *self.closed {
       if frame.opcode == OpCode::Close {
         return Ok(()); // Already sent close, this is a no-op
       }
@@ -1029,13 +1188,13 @@ impl WriteHalf {
     }
     let is_close = frame.opcode == OpCode::Close;
     if is_close {
-      self.closed = true;
+      *self.closed = true;
     }
 
     if self.vectored && frame.payload.len() > self.writev_threshold {
       frame.writev(stream).await?;
     } else {
-      let text = frame.write(&mut self.write_buffer);
+      let text = frame.write(self.write_buffer);
       stream.write_all(text).await?;
     }
 
