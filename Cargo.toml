@@ -13,6 +13,11 @@ path = "examples/echo_server.rs"
 required-features = ["upgrade"]
 
 [[example]]
+name = "echo_server_pmd"
+path = "examples/echo_server_pmd.rs"
+required-features = ["upgrade", "permessage-deflate"]
+
+[[example]]
 name = "autobahn_client"
 path = "examples/autobahn_client.rs"
 required-features = ["upgrade"]
@@ -50,6 +55,11 @@ hyper = { version = "1", features = [
 pin-project = { version = "1.0.8", optional = true }
 base64 = { version = "0.22.0", optional = true }
 sha1 = { version = "0.10.5", optional = true }
+# A compatible range is safe because the host treats every `CodecError` as
+# terminal: `begin_compressed_message` arms its unresolved bit before calling the
+# codec, so a variant added to the non-exhaustive enum in a later 0.1.x cannot
+# leave this connection's write state looking untouched.
+ws-pmd = { version = "0.1", optional = true }
 utf-8 = "0.7.5"
 rand = "0.9.3"
 thiserror = "1.0.40"
@@ -72,6 +82,7 @@ upgrade = [
 ]
 simd = ["simdutf8"]
 unstable-split = []
+permessage-deflate = ["dep:ws-pmd"]
 # Axum integration
 with_axum = ["axum-core", "http", "async-trait"]
 
@@ -80,6 +91,7 @@ tokio = { version = "1.25.0", features = ["full", "macros"] }
 tokio-rustls = "0.26.0"
 hyper-util = { version = "0.1.0", features = ["tokio"] }
 http-body-util = { version = "0.1.0" }
+http = "1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 assert2 = "0.3.4"
 trybuild = "1.0.80"
@@ -89,10 +101,31 @@ webpki-roots = "1.0"
 bytes = "1.4.0"
 axum = "0.8.1"
 
+# The independent inflater the compressed-write rows check against, so a message
+# is not read back by the same crate that produced it.
+#
+# `rust_backend` is named because a dev-dependency is compiled in every arm,
+# including the ones without `permessage-deflate` -- where `ws-pmd` is absent
+# from the graph and nothing else would select a backend, so `flate2` would
+# `compile_error!` and take the feature-off test run with it. It is a floor
+# rather than a choice: `flate2` prefers any zlib backend over this one, so
+# whenever `ws-pmd` forwards `zlib-rs` or `zlib` the single `flate2` in the
+# graph is built that way and the oracle is the same implementation as the
+# encoder it is checking.
+[dev-dependencies.flate2]
+version = "1.0.31"
+default-features = false
+features = ["rust_backend"]
+
 [[test]]
 name = "upgrade"
 path = "tests/upgrade.rs"
 required-features = ["upgrade"]
+
+[[test]]
+name = "upgrade_permessage_deflate"
+path = "tests/upgrade_permessage_deflate.rs"
+required-features = ["upgrade", "permessage-deflate"]
 
 [[test]]
 name = "split"
@@ -103,6 +136,24 @@ required-features = ["upgrade", "unstable-split"]
 name = "concurrency"
 path = "tests/concurrency.rs"
 required-features = ["upgrade"]
+
+[[test]]
+name = "permessage_deflate_embedding"
+path = "tests/permessage_deflate_embedding.rs"
+required-features = ["permessage-deflate", "unstable-split"]
+
+[[test]]
+name = "permessage_deflate_read"
+path = "tests/permessage_deflate_read.rs"
+required-features = ["permessage-deflate"]
+
+[[test]]
+name = "permessage_deflate_write"
+path = "tests/permessage_deflate_write.rs"
+# Only the extension: the split-half rows inside are `cfg`-gated, so requiring
+# `unstable-split` here would refuse to build a single unsplit writer row under
+# the minimal feature set.
+required-features = ["permessage-deflate"]
 
 [[bench]]
 name = "unmask"
@@ -119,4 +170,4 @@ lto = true
 codegen-units = 1
 
 [package.metadata.docs.rs]
-features = ["upgrade", "with_axum"]
+features = ["upgrade", "with_axum", "permessage-deflate", "unstable-split"]

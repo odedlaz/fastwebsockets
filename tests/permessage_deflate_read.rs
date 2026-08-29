@@ -1,0 +1,735 @@
+//! The receive half of permessage-deflate, driven through the public API.
+//!
+//! Rows write real frame bytes and read back what an application would get, so
+//! nothing here depends on crate internals. Client-to-server bytes come from
+//! the negotiated client encoder, so the decoder sees a stream a conformant
+//! peer would send.
+//!
+//! A row expecting an error must guarantee its read terminates: most drop the
+//! writing half so a wrong accept ends at EOF, and the rows that hold the peer
+//! open on purpose bound the read with a timeout instead. Without one or the
+//! other, a wrong accept waits forever rather than failing.
+
+use fastwebsockets::FragmentCollector;
+use fastwebsockets::Frame;
+use fastwebsockets::OpCode;
+use fastwebsockets::Role;
+use fastwebsockets::WebSocket;
+use fastwebsockets::WebSocketError;
+use http::header::SEC_WEBSOCKET_EXTENSIONS;
+use http::HeaderMap;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::io::DuplexStream;
+use tokio::time::timeout;
+use ws_pmd::ClientConfig;
+use ws_pmd::ClientOffer;
+use ws_pmd::Encoder;
+use ws_pmd::EncoderConfig;
+use ws_pmd::Negotiated;
+use ws_pmd::PmdComposition;
+use ws_pmd::ServerConfig;
+use ws_pmd::ServerHandshake;
+
+const TEXT: u8 = OpCode::Text as u8;
+const BINARY: u8 = OpCode::Binary as u8;
+const CONTINUATION: u8 = OpCode::Continuation as u8;
+const PING: u8 = OpCode::Ping as u8;
+
+/// One real handshake. The client's encoder and the server's decoder are the
+/// matched pair for client-to-server, the direction every row sends in.
+fn agree() -> (Negotiated, Negotiated) {
+  let config = ClientConfig::new();
+
+  let mut request = HeaderMap::new();
+  let offer = ClientOffer::install(config, &mut request)
+    .expect("the request carries no other offer");
+  let client = offer
+    .seal(&request)
+    .expect("the request is the one the offer was installed in");
+
+  let server = ServerHandshake::accept(ServerConfig::new(), &request)
+    .expect("the offer is legal")
+    .expect("the server selects permessage-deflate");
+  let mut response = HeaderMap::new();
+  response.append(SEC_WEBSOCKET_EXTENSIONS, server.value().clone());
+
+  let server = server
+    .finish(&response, PmdComposition::Compatible)
+    .expect("the response is the server's own element")
+    .expect("the server selected it");
+  let client = client
+    .finish(&response, PmdComposition::Compatible)
+    .expect("the response refines the offer")
+    .expect("the server selected it");
+
+  (client, server)
+}
+
+/// A server socket holding the server side of one handshake, plus the client's
+/// encoder for producing what the peer would have sent.
+fn client_to_server() -> (DuplexStream, WebSocket<DuplexStream>, Encoder) {
+  let (client, server) = agree();
+  let (encoder, _decoder) = client.into_codecs(EncoderConfig::new());
+  let (peer, socket) = tokio::io::duplex(1 << 16);
+  let ws = WebSocket::after_handshake_with_permessage_deflate(
+    socket,
+    Role::Server,
+    server,
+    EncoderConfig::new(),
+  );
+  (peer, ws, encoder)
+}
+
+fn compress(encoder: &mut Encoder, payload: &[u8]) -> Vec<u8> {
+  encoder
+    .prepare_message(payload)
+    .expect("the encoder is not poisoned")
+    .commit()
+}
+
+/// A frame written byte by byte, because RSV1 is not reachable through
+/// `Frame`'s public constructors and these rows are about that bit.
+fn raw_frame(
+  fin: bool,
+  rsv1: bool,
+  opcode: u8,
+  mask: Option<[u8; 4]>,
+  payload: &[u8],
+) -> Vec<u8> {
+  let mut out = vec![(u8::from(fin) << 7) | (u8::from(rsv1) << 6) | opcode];
+  let masked = u8::from(mask.is_some()) << 7;
+  if payload.len() < 126 {
+    out.push(masked | payload.len() as u8);
+  } else {
+    out.push(masked | 126);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+  }
+  match mask {
+    Some(key) => {
+      out.extend_from_slice(&key);
+      out.extend(
+        payload
+          .iter()
+          .enumerate()
+          .map(|(i, b)| b ^ key[i % key.len()]),
+      );
+    }
+    None => out.extend_from_slice(payload),
+  }
+  out
+}
+
+/// Error assertions match variants. Exact `Display` text is also asserted
+/// where the text itself is contract rather than diagnostics.
+macro_rules! assert_error_variant {
+  ($result:expr, $variant:pat) => {{
+    let error = $result.err().expect("this row is an error");
+    assert!(matches!(error, $variant), "unexpected error: {error}");
+  }};
+}
+
+#[tokio::test]
+async fn a_compressed_message_arrives_decompressed() {
+  let (mut peer, mut ws, mut encoder) = client_to_server();
+  let compressed = compress(&mut encoder, b"the quick brown fox");
+
+  peer
+    .write_all(&raw_frame(true, true, TEXT, None, &compressed))
+    .await
+    .unwrap();
+
+  let frame = ws.read_frame().await.expect("the message decodes");
+  assert_eq!(frame.payload, b"the quick brown fox");
+  assert_eq!(frame.opcode, OpCode::Text);
+}
+
+#[tokio::test]
+async fn a_compressed_message_split_across_fragments_arrives_whole() {
+  let (mut peer, ws, mut encoder) = client_to_server();
+  let mut ws = FragmentCollector::new(ws);
+  let compressed = compress(&mut encoder, b"fragmented and compressed");
+  let (head, tail) = compressed.split_at(compressed.len() / 2);
+
+  // RFC 7692 section 6: RSV1 on the first fragment only.
+  let mut frames = raw_frame(false, true, BINARY, None, head);
+  frames.extend(raw_frame(true, false, CONTINUATION, None, tail));
+  peer.write_all(&frames).await.unwrap();
+
+  let frame = ws.read_frame().await.expect("the message decodes");
+  assert_eq!(frame.payload, b"fragmented and compressed");
+}
+
+/// A control frame may interleave a fragmented message without being part of
+/// it, so it must leave compressed mode set -- the continuation is only
+/// decompressed if it is. `auto_pong` answers the Ping, so one read still
+/// yields one whole message.
+#[tokio::test]
+async fn a_control_frame_between_compressed_fragments_keeps_the_mode() {
+  let (mut peer, ws, mut encoder) = client_to_server();
+  let mut ws = FragmentCollector::new(ws);
+  let compressed = compress(&mut encoder, b"a ping in the middle");
+  let (head, tail) = compressed.split_at(compressed.len() / 2);
+
+  let mut frames = raw_frame(false, true, BINARY, None, head);
+  frames.extend(raw_frame(true, false, PING, None, b"ping"));
+  frames.extend(raw_frame(true, false, CONTINUATION, None, tail));
+  peer.write_all(&frames).await.unwrap();
+
+  let frame = ws.read_frame().await.expect("the message decodes");
+  assert_eq!(frame.payload, b"a ping in the middle");
+}
+
+/// RFC 6455 section 5.4 forbids interleaving, whether or not the open message
+/// is compressed. The restart is plain on purpose: a compressed one would also
+/// run the decoder, and a codec error could carry the row instead.
+///
+/// A valid frame is queued behind the refusal, so a collector that recovered
+/// would deliver `after`.
+///
+/// This binds the read half's guard, not the accumulator's: removing
+/// `Fragments`' own data-start refusal leaves the row green.
+async fn assert_compressed_restart_is_terminal(second_fin: bool) {
+  let (mut peer, ws, mut encoder) = client_to_server();
+  let mut ws = FragmentCollector::new(ws);
+  let compressed = compress(&mut encoder, b"interrupted");
+  let (head, _tail) = compressed.split_at(compressed.len() / 2);
+
+  let mut frames = raw_frame(false, true, BINARY, None, head);
+  frames.extend(raw_frame(second_fin, false, BINARY, None, b"restart"));
+  frames.extend(raw_frame(true, false, BINARY, None, b"after"));
+  peer.write_all(&frames).await.unwrap();
+  drop(peer);
+
+  assert_error_variant!(ws.read_frame().await, WebSocketError::InvalidFragment);
+  for _ in 0..3 {
+    match ws.read_frame().await {
+      Ok(frame) => panic!(
+        "a queued frame was delivered after a refused message: {:?}",
+        String::from_utf8_lossy(&frame.payload)
+      ),
+      Err(error) => assert!(
+        matches!(error, WebSocketError::InvalidFragment),
+        "unexpected error: {error}"
+      ),
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_non_final_restart_during_a_compressed_message_is_terminal() {
+  assert_compressed_restart_is_terminal(false).await;
+}
+
+#[tokio::test]
+async fn a_final_restart_during_a_compressed_message_is_terminal() {
+  assert_compressed_restart_is_terminal(true).await;
+}
+
+/// The same restart against the raw `read_frame` path. The collector rows
+/// cannot speak for it: `ReadHalf` owns the decoder and the mode, and the
+/// collector refuses the restart whichever way `ReadHalf` routed it.
+///
+/// `peer` is held open, so the read is bounded by a timeout rather than by
+/// EOF. A valid continuation is queued, so a read answering from the stream
+/// delivers `after`; once consumed, a read that touched the stream blocks
+/// forever, and the timeout makes that a failure.
+async fn assert_raw_compressed_restart_is_terminal(second_fin: bool) {
+  let (mut peer, mut ws, mut encoder) = client_to_server();
+  let compressed = compress(&mut encoder, b"interrupted");
+  let (head, _tail) = compressed.split_at(compressed.len() / 2);
+
+  let mut frames = raw_frame(false, true, BINARY, None, head);
+  frames.extend(raw_frame(second_fin, false, BINARY, None, b"restart"));
+  frames.extend(raw_frame(true, false, CONTINUATION, None, b"after"));
+  peer.write_all(&frames).await.unwrap();
+
+  ws.read_frame()
+    .await
+    .expect("the first fragment decompresses");
+  assert_error_variant!(ws.read_frame().await, WebSocketError::InvalidFragment);
+  for _ in 0..3 {
+    let read = timeout(Duration::from_secs(10), ws.read_frame())
+      .await
+      .expect("a failed read half answers without reading the stream");
+    match read {
+      Ok(frame) => panic!(
+        "a queued frame was delivered after a refused restart: {:?}",
+        String::from_utf8_lossy(&frame.payload)
+      ),
+      Err(error) => assert!(
+        matches!(error, WebSocketError::InvalidFragment),
+        "unexpected error: {error}"
+      ),
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_raw_non_final_restart_during_a_compressed_message_is_terminal() {
+  assert_raw_compressed_restart_is_terminal(false).await;
+}
+
+#[tokio::test]
+async fn a_raw_final_restart_during_a_compressed_message_is_terminal() {
+  assert_raw_compressed_restart_is_terminal(true).await;
+}
+
+/// How much of the restart's header is actually written.
+enum RestartShape {
+  BelowMaximum,
+  AtMaximum,
+  ExtendedLengthWithheld,
+  MaskKeyWithheld,
+}
+
+/// Below 126, so an advertised length fits the base header and `AtMaximum`
+/// says something about the size policy, not about bytes that never arrived.
+const HEADER_ROW_MAXIMUM: usize = 100;
+
+fn restart_header(
+  fin: bool,
+  rsv1: bool,
+  opcode: OpCode,
+  shape: RestartShape,
+) -> Vec<u8> {
+  let first = (u8::from(fin) << 7) | (u8::from(rsv1) << 6) | opcode as u8;
+  let second = match shape {
+    RestartShape::BelowMaximum => (HEADER_ROW_MAXIMUM - 1) as u8,
+    RestartShape::AtMaximum => HEADER_ROW_MAXIMUM as u8,
+    // 126 promises two more length bytes, and the mask bit promises four key
+    // bytes. Neither is written, so a guard placed after either read strands.
+    RestartShape::ExtendedLengthWithheld => 126,
+    RestartShape::MaskKeyWithheld => 0b1000_0000 | 1,
+  };
+  vec![first, second]
+}
+
+/// The restart refused from its base header alone, the earliest point RFC 6455
+/// section 5.4 can apply to it.
+///
+/// The peer is held open and the restart's payload is never written, so a
+/// guard running after the length or payload stage cannot answer *this* way:
+/// it consumes the base header first, then either returns a competing size
+/// error or blocks on bytes nobody will send. The first read's variant tells
+/// those apart, and the timeout turns the block into a failure.
+///
+/// The valid frame is queued only after the first read returns; queued
+/// earlier, the refusal could consume it. Its delivery arm is unreachable for
+/// that reason and stays defensive; `assert_raw_compressed_restart_is_terminal`
+/// writes whole frames and is where it can fire.
+///
+/// Neither arm says which mechanism repeated the refusal: a re-parse and a
+/// stored cause are identical from out here, and only the first exists.
+async fn assert_restart_header_is_terminal(
+  second_fin: bool,
+  second_rsv1: bool,
+  second_opcode: OpCode,
+  shape: RestartShape,
+) {
+  let (mut peer, mut ws, mut encoder) = client_to_server();
+  ws.set_max_message_size(HEADER_ROW_MAXIMUM);
+  let compressed = compress(&mut encoder, b"interrupted");
+  let (head, _tail) = compressed.split_at(compressed.len() / 2);
+
+  peer
+    .write_all(&raw_frame(false, true, BINARY, None, head))
+    .await
+    .unwrap();
+  ws.read_frame()
+    .await
+    .expect("the first fragment decompresses");
+
+  peer
+    .write_all(&restart_header(
+      second_fin,
+      second_rsv1,
+      second_opcode,
+      shape,
+    ))
+    .await
+    .unwrap();
+
+  let refusal = timeout(Duration::from_secs(10), ws.read_frame())
+    .await
+    .expect("the base header decides it, so the read waits for nothing more");
+  assert_error_variant!(refusal, WebSocketError::InvalidFragment);
+
+  peer
+    .write_all(&raw_frame(true, false, BINARY, None, b"after"))
+    .await
+    .unwrap();
+  for _ in 0..3 {
+    let read = timeout(Duration::from_secs(10), ws.read_frame())
+      .await
+      .expect("a terminal direction answers without reading the stream");
+    match read {
+      Ok(frame) => panic!(
+        "a queued frame was delivered after a refused restart: {:?}",
+        String::from_utf8_lossy(&frame.payload)
+      ),
+      Err(error) => assert!(
+        matches!(error, WebSocketError::InvalidFragment),
+        "unexpected error: {error}"
+      ),
+    }
+  }
+}
+
+// One row per `RestartShape` pins the guard before consumption, size checks,
+// and withheld-header reads. FIN and RSV1 each take both values; the
+// extended-length row uses Text, so both data opcodes are covered.
+#[tokio::test]
+async fn a_non_final_plain_restart_header_below_the_maximum_is_terminal() {
+  assert_restart_header_is_terminal(
+    false,
+    false,
+    OpCode::Binary,
+    RestartShape::BelowMaximum,
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn a_non_final_compressed_restart_header_at_the_maximum_is_terminal() {
+  assert_restart_header_is_terminal(
+    false,
+    true,
+    OpCode::Binary,
+    RestartShape::AtMaximum,
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn a_final_plain_restart_header_without_its_mask_is_terminal() {
+  assert_restart_header_is_terminal(
+    true,
+    false,
+    OpCode::Binary,
+    RestartShape::MaskKeyWithheld,
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn a_final_compressed_restart_header_without_its_length_is_terminal() {
+  assert_restart_header_is_terminal(
+    true,
+    true,
+    OpCode::Text,
+    RestartShape::ExtendedLengthWithheld,
+  )
+  .await;
+}
+
+/// Opcode and reserved-bit validation sits above the interleave guard, so an
+/// open compressed message must not turn either into `InvalidFragment`.
+///
+/// Neither error needs to be sticky: both are raised before the base header is
+/// consumed, so a later read re-parses the same two bytes and fails the same
+/// way. The peer stays open, so a read that went to the stream would block.
+async fn assert_header_error_precedes_the_guard(
+  first_byte: u8,
+  is_expected: fn(&WebSocketError) -> bool,
+) {
+  let (mut peer, mut ws, mut encoder) = client_to_server();
+  let compressed = compress(&mut encoder, b"interrupted");
+  let (head, _tail) = compressed.split_at(compressed.len() / 2);
+
+  peer
+    .write_all(&raw_frame(false, true, BINARY, None, head))
+    .await
+    .unwrap();
+  ws.read_frame()
+    .await
+    .expect("the first fragment decompresses");
+
+  peer.write_all(&[first_byte, 1]).await.unwrap();
+
+  for _ in 0..3 {
+    let read = timeout(Duration::from_secs(10), ws.read_frame())
+      .await
+      .expect(
+        "the base header stays buffered, so a repeat parse reads nothing",
+      );
+    let error = read.err().expect("this row is an error");
+    assert!(is_expected(&error), "unexpected error: {error}");
+  }
+}
+
+#[tokio::test]
+async fn an_invalid_opcode_outranks_the_restart_guard() {
+  assert_header_error_precedes_the_guard(0b1000_1011, |error| {
+    matches!(error, WebSocketError::InvalidValue)
+  })
+  .await;
+}
+
+#[tokio::test]
+async fn rsv2_on_a_restart_outranks_the_restart_guard() {
+  assert_header_error_precedes_the_guard(0b1010_0010, |error| {
+    matches!(error, WebSocketError::ReservedBitsNotZero)
+  })
+  .await;
+}
+
+#[tokio::test]
+async fn rsv2_and_rsv3_are_rejected_whatever_is_negotiated() {
+  for bit in [0b0010_0000, 0b0001_0000] {
+    let (mut peer, mut ws, _encoder) = client_to_server();
+    let mut frame = raw_frame(true, false, TEXT, None, b"x");
+    frame[0] |= bit;
+    peer.write_all(&frame).await.unwrap();
+    drop(peer);
+
+    assert_error_variant!(
+      ws.read_frame().await,
+      WebSocketError::ReservedBitsNotZero
+    );
+  }
+}
+
+#[tokio::test]
+async fn rsv1_on_a_control_frame_is_rejected() {
+  let (mut peer, mut ws, _encoder) = client_to_server();
+
+  peer
+    .write_all(&raw_frame(true, true, PING, None, b"x"))
+    .await
+    .unwrap();
+  drop(peer);
+
+  assert_error_variant!(
+    ws.read_frame().await,
+    WebSocketError::ReservedBitsNotZero
+  );
+}
+
+#[tokio::test]
+async fn rsv1_on_a_continuation_is_rejected() {
+  let (mut peer, mut ws, mut encoder) = client_to_server();
+  let compressed = compress(&mut encoder, b"two fragments");
+  let (head, tail) = compressed.split_at(compressed.len() / 2);
+
+  let mut frames = raw_frame(false, true, BINARY, None, head);
+  frames.extend(raw_frame(true, true, CONTINUATION, None, tail));
+  peer.write_all(&frames).await.unwrap();
+  drop(peer);
+
+  ws.read_frame().await.expect("the first fragment is legal");
+  assert_error_variant!(
+    ws.read_frame().await,
+    WebSocketError::ReservedBitsNotZero
+  );
+}
+
+/// A caller that turned auto-unmask off calls `unmask()` on whatever arrives
+/// without inspecting RSV1, so both kinds must yield the same payload -- or
+/// that caller has to know which kind it is holding.
+#[tokio::test]
+async fn the_public_unmask_yields_one_plaintext_under_the_opt_out() {
+  const PAYLOAD: &[u8] = b"same bytes either way";
+  const KEY: [u8; 4] = [7, 8, 9, 10];
+
+  // Each frame outlives its socket, so the payloads asserted below are owned
+  // rather than borrowed out of a buffer that could still be rewritten.
+  let mut from_compressed = {
+    let (mut peer, mut ws, mut encoder) = client_to_server();
+    ws.set_auto_apply_mask(false);
+    let compressed = compress(&mut encoder, PAYLOAD);
+    peer
+      .write_all(&raw_frame(true, true, BINARY, Some(KEY), &compressed))
+      .await
+      .unwrap();
+    ws.read_frame().await.expect("the message decodes")
+  };
+  let mut from_plain = {
+    let (mut peer, mut ws, _encoder) = client_to_server();
+    ws.set_auto_apply_mask(false);
+    peer
+      .write_all(&raw_frame(true, false, BINARY, Some(KEY), PAYLOAD))
+      .await
+      .unwrap();
+    ws.read_frame().await.expect("a plain frame still reads")
+  };
+
+  from_compressed.unmask();
+  from_plain.unmask();
+
+  assert_eq!(from_compressed.payload, PAYLOAD);
+  assert_eq!(from_plain.payload, PAYLOAD);
+}
+
+/// A plain frame at exactly the maximum, so only the host's wire check can
+/// refuse it -- the codec's stricter output ceiling never runs.
+#[tokio::test]
+async fn plain_wire_length_of_exactly_the_maximum_is_rejected() {
+  let (mut peer, mut ws, _encoder) = client_to_server();
+  ws.set_max_message_size(64);
+
+  peer
+    .write_all(&raw_frame(true, false, BINARY, None, &[b'a'; 64]))
+    .await
+    .unwrap();
+  drop(peer);
+
+  assert_error_variant!(ws.read_frame().await, WebSocketError::FrameTooLarge);
+}
+
+/// The decompressed operand accumulates across fragments, so this pair binds
+/// the configured maximum, not either fragment's size. The raw socket is
+/// deliberate: `FragmentCollector` reports the same error from its own
+/// cumulative check, so behind it neither row could attribute the refusal.
+#[tokio::test]
+async fn a_fragmented_message_one_below_the_maximum_is_accepted() {
+  let (mut peer, mut ws, mut encoder) = client_to_server();
+  ws.set_max_message_size(64);
+  let compressed = compress(&mut encoder, &[b'a'; 63]);
+  let (head, tail) = compressed.split_at(compressed.len() / 2);
+
+  let mut frames = raw_frame(false, true, BINARY, None, head);
+  frames.extend(raw_frame(true, false, CONTINUATION, None, tail));
+  peer.write_all(&frames).await.unwrap();
+
+  let first = ws.read_frame().await.expect("the first fragment decodes");
+  let second = ws
+    .read_frame()
+    .await
+    .expect("63 is under the maximum of 64");
+  // The sum alone would still hold if the codec returned everything on the
+  // final fragment, which is the cumulative premise this pair rests on.
+  assert!(
+    !first.payload.is_empty(),
+    "the first fragment decoded nothing"
+  );
+  assert!(
+    !second.payload.is_empty(),
+    "the second fragment decoded nothing"
+  );
+  assert_eq!(first.payload.len() + second.payload.len(), 63);
+}
+
+/// The compressed wire length is asserted to stay below the maximum, so this
+/// row cannot pass on the wire operand instead -- that is its difference from
+/// `plain_wire_length_of_exactly_the_maximum_is_rejected`. The queued frame
+/// proves the stored codec error keeps mapping to the same host error without
+/// another frame being read.
+#[tokio::test]
+async fn a_fragmented_message_of_exactly_the_maximum_is_rejected() {
+  let (mut peer, mut ws, mut encoder) = client_to_server();
+  ws.set_max_message_size(64);
+  let compressed = compress(&mut encoder, &[b'a'; 64]);
+  assert!(
+    compressed.len() < 64,
+    "the wire operand must stay under the maximum: {}",
+    compressed.len()
+  );
+  let (head, tail) = compressed.split_at(compressed.len() / 2);
+
+  let mut frames = raw_frame(false, true, BINARY, None, head);
+  frames.extend(raw_frame(true, false, CONTINUATION, None, tail));
+  frames.extend(raw_frame(true, false, BINARY, None, b"after"));
+  peer.write_all(&frames).await.unwrap();
+  drop(peer);
+
+  let first = ws
+    .read_frame()
+    .await
+    .expect("the first fragment is under it");
+  // Same premise as the accepting row: a first fragment that decoded nothing
+  // would leave this proving the final fragment's size on its own.
+  assert!(
+    !first.payload.is_empty(),
+    "the first fragment decoded nothing"
+  );
+  for _ in 0..3 {
+    assert_error_variant!(ws.read_frame().await, WebSocketError::FrameTooLarge);
+  }
+}
+
+#[tokio::test]
+async fn a_codec_error_fails_every_later_read_without_reading_another_frame() {
+  let (mut peer, mut ws, _encoder) = client_to_server();
+
+  // Not a DEFLATE stream, so the decoder rejects it and this direction is done.
+  let mut frames = raw_frame(true, true, BINARY, None, b"\xff\xff\xff\xff");
+  // A frame the socket must never reach: if the second read consumed it, this
+  // row would come back Ok.
+  frames.extend(raw_frame(true, false, BINARY, None, b"after"));
+  peer.write_all(&frames).await.unwrap();
+  drop(peer);
+
+  // Freeze the public `Compression` display text here: it is contract, not
+  // diagnostics. The second read checks the variant.
+  let error = ws.read_frame().await.err().expect("this row is an error");
+  assert_eq!(format!("{error}"), "permessage-deflate codec failed");
+  assert_error_variant!(ws.read_frame().await, WebSocketError::Compression(_));
+}
+
+#[cfg(feature = "unstable-split")]
+#[tokio::test]
+async fn a_compressed_message_reaches_a_split_read_half() {
+  let (client, server) = agree();
+  let (mut encoder, _decoder) = client.into_codecs(EncoderConfig::new());
+  let (mut peer, socket) = tokio::io::duplex(1 << 16);
+  let (read, write) = tokio::io::split(socket);
+  let (mut ws_read, _ws_write) =
+    fastwebsockets::after_handshake_split_with_permessage_deflate(
+      read,
+      write,
+      Role::Server,
+      server,
+      EncoderConfig::new(),
+    );
+  let compressed = compress(&mut encoder, b"split and compressed");
+
+  peer
+    .write_all(&raw_frame(true, true, BINARY, None, &compressed))
+    .await
+    .unwrap();
+
+  let frame = ws_read
+    .read_frame(&mut |_: Frame<'_>| async { Ok::<(), std::io::Error>(()) })
+    .await
+    .expect("the message decodes");
+  assert_eq!(frame.payload, b"split and compressed");
+}
+
+/// RFC 6455 section 5.2 requires failing the connection, so the rejection must
+/// stick -- and it does by construction, not by a flag: the RSV check runs
+/// before the header bytes are consumed, so every later read re-reads them.
+///
+/// The illegal frames carry no payload on purpose. A leftover payload byte is
+/// what a resynchronising read would parse as a header, and `b'x'` is `0x78`
+/// with all three RSV bits set -- so the row would pass for an unrelated
+/// reason. Empty payloads put the next frame's real header there instead, so
+/// resynchronising delivers `after` and the row fails.
+#[tokio::test]
+async fn an_illegal_rsv1_frame_fails_every_later_read() {
+  // A decoder-less socket belongs here too: it takes a different route to the
+  // same rejection, and only one of the two routes leaves the header unread.
+  for (opcode, decoder) in [(PING, true), (CONTINUATION, true), (TEXT, false)] {
+    let (mut peer, mut ws) = if decoder {
+      let (peer, ws, _encoder) = client_to_server();
+      (peer, ws)
+    } else {
+      let (peer, socket) = tokio::io::duplex(1 << 16);
+      (peer, WebSocket::after_handshake(socket, Role::Server))
+    };
+
+    let mut frames = raw_frame(true, true, opcode, None, b"");
+    // A frame that must never be delivered: reaching it would mean the socket
+    // resynchronised past a connection-failing error.
+    frames.extend(raw_frame(true, false, BINARY, None, b"after"));
+    peer.write_all(&frames).await.unwrap();
+    drop(peer);
+
+    for _ in 0..3 {
+      assert_error_variant!(
+        ws.read_frame().await,
+        WebSocketError::ReservedBitsNotZero
+      );
+    }
+  }
+}

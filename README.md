@@ -57,7 +57,35 @@ let incoming = ws.read_frame().await?;
 assert!(incoming.fin);
 ```
 
-> permessage-deflate is not supported yet.
+**permessage-deflate**
+
+Enable the `permessage-deflate` feature and build the connection with
+`after_handshake_with_permessage_deflate`. Incoming compressed messages are
+decompressed before the application sees them.
+
+Outgoing messages are compressed one at a time, and only when asked --
+`write_frame` stays a plain-frame API:
+
+```rust
+ws.begin_compressed_message(OpCode::Text)?
+  .write_non_final_fragment(b"the first half ")
+  .await?
+  .write_final_fragment(b"and the second")
+  .await?;
+```
+
+The application chooses where the fragments fall; fastwebsockets chooses the
+opcodes, FIN, RSV1 and masking. Each boundary costs a sync flush, so many small
+fragments compress worse than one message would: fragment because you do not
+hold the payload in full, not because it is large. An empty non-final fragment
+is a boundary you declared and still puts a frame on the wire.
+
+A message that is begun and never finished -- dropped, cancelled, or stopped by
+an I/O error -- is terminal for the writer. It can no longer prove this
+direction's compression history matches what the peer can have received, so
+every write route then fails rather than sending octets the peer would decode to
+nonsense. A guard dropped before its first fragment did write nothing, but by
+then nothing on this side can establish that.
 
 **HTTP Upgrade**
 

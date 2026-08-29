@@ -1,0 +1,7 @@
+{
+  "_comment": "Expected manifest for this lane. The manifest is a function of (tester image, this spec); keeping the expectation beside the spec means neither can move without the other in the same commit.",
+  "image": "crossbario/autobahn-testsuite:latest@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074",
+  "manifest_ids": 216,
+  "manifest_sha256": "3a4fff40fac22221993a3fb622ed63f65fbb458db5808438179c4c83f2597117",
+  "spec_sha256": "202de317283fdc381bc72116cd5b8dda1b0bf0815e638c811ef70699a68aa2c6"
+}

@@ -1,0 +1,15 @@
+{
+  "outdir": "./reports/servers-pmd",
+  "servers": [
+    {
+      "agent": "fastwebsockets",
+      "url": "ws://localhost:8080"
+    }
+  ],
+  "cases": [
+    "12.*",
+    "13.*"
+  ],
+  "exclude-cases": [],
+  "exclude-agent-cases": {}
+}

@@ -5,10 +5,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::io::DuplexStream;
 
 use fastwebsockets::FragmentCollector;
-use fastwebsockets::Frame;
 use fastwebsockets::OpCode;
 use fastwebsockets::Role;
 use fastwebsockets::WebSocket;
+use fastwebsockets::WebSocketError;
 
 #[tokio::test]
 async fn test_fragmented_text_with_partial_utf8() {
@@ -156,4 +156,62 @@ async fn test_invalid_unfragmented_utf8() {
 
   server_task.await.unwrap();
   client_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_codepoint_split_across_multiple_continuations() {
+  // A codepoint may straddle more than one frame boundary: 😀 arrives one byte
+  // in the text frame, two in a continuation, and its last byte in the final
+  // continuation.
+  let (mut client, server) = tokio::io::duplex(1024);
+  let ws = WebSocket::after_handshake(server, Role::Server);
+  let mut ws = FragmentCollector::new(ws);
+
+  let mut head = b"Hello ".to_vec();
+  head.push(0xF0);
+  let mut frames = create_raw_frame(false, OpCode::Text, &head);
+  frames.extend(create_raw_frame(false, OpCode::Continuation, &[0x9F, 0x98]));
+  frames.extend(create_raw_frame(true, OpCode::Continuation, &[0x80, b'!']));
+  client.write_all(&frames).await.unwrap();
+
+  let frame = ws.read_frame().await.unwrap();
+  assert_eq!(frame.opcode, OpCode::Text);
+  assert_eq!(std::str::from_utf8(&frame.payload).unwrap(), "Hello 😀!");
+}
+
+#[tokio::test]
+async fn test_fragmented_text_rejects_incomplete_tail() {
+  // The final continuation carries a codepoint prefix that nothing completes.
+  let (mut client, server) = tokio::io::duplex(1024);
+  let ws = WebSocket::after_handshake(server, Role::Server);
+  let mut ws = FragmentCollector::new(ws);
+
+  let mut frames = create_raw_frame(false, OpCode::Text, b"Hello ");
+  frames.extend(create_raw_frame(true, OpCode::Continuation, &[0xF0, 0x9F]));
+  client.write_all(&frames).await.unwrap();
+
+  assert!(matches!(
+    ws.read_frame().await,
+    Err(WebSocketError::InvalidUTF8)
+  ));
+}
+
+#[tokio::test]
+async fn test_fragmented_text_rejects_unfinished_carryover_tail() {
+  // The final continuation extends a carried-over codepoint prefix without
+  // completing it, so the message ends mid-codepoint.
+  let (mut client, server) = tokio::io::duplex(1024);
+  let ws = WebSocket::after_handshake(server, Role::Server);
+  let mut ws = FragmentCollector::new(ws);
+
+  let mut head = b"Hello ".to_vec();
+  head.push(0xF0);
+  let mut frames = create_raw_frame(false, OpCode::Text, &head);
+  frames.extend(create_raw_frame(true, OpCode::Continuation, &[0x9F]));
+  client.write_all(&frames).await.unwrap();
+
+  assert!(matches!(
+    ws.read_frame().await,
+    Err(WebSocketError::InvalidUTF8)
+  ));
 }

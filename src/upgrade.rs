@@ -36,6 +36,10 @@ use std::task::Poll;
 use crate::Role;
 use crate::WebSocket;
 use crate::WebSocketError;
+#[cfg(feature = "permessage-deflate")]
+use ws_pmd::EncoderConfig;
+#[cfg(feature = "permessage-deflate")]
+use ws_pmd::Negotiated;
 
 fn sec_websocket_protocol(key: &[u8]) -> String {
   let mut sha1 = Sha1::new();
@@ -64,6 +68,8 @@ impl IncomingUpgrade {
 
     let stream = UpgradeFut {
       inner: self.on_upgrade,
+      #[cfg(feature = "permessage-deflate")]
+      permessage_deflate: None,
     };
 
     Ok((response, stream))
@@ -111,6 +117,45 @@ where
 pub struct UpgradeFut {
   #[pin]
   inner: hyper::upgrade::OnUpgrade,
+  // Set by `with_permessage_deflate` after the host has built its response.
+  // Nothing here checks the pairing; see that method's contract.
+  #[cfg(feature = "permessage-deflate")]
+  permessage_deflate: Option<(Negotiated, EncoderConfig)>,
+}
+
+#[cfg(feature = "permessage-deflate")]
+impl UpgradeFut {
+  /// Builds the socket with a settled `permessage-deflate` agreement.
+  ///
+  /// # Pairing
+  ///
+  /// This is a contract on the caller, and nothing in the types enforces it.
+  /// `negotiated` must be the value returned by
+  /// [`ServerHandshake::finish`](ws_pmd::ServerHandshake::finish) called
+  /// against the exact final response paired with this future, and that
+  /// response must not change afterwards. A `Negotiated` finalized against some
+  /// other response -- an earlier draft, a different connection, or one edited
+  /// after finalization -- compiles and connects, and configures the codecs for
+  /// a wire contract the peer was never sent.
+  ///
+  /// The omission is the same disagreement in the other direction: if the final
+  /// response accepts `permessage-deflate` and this method is never called, the
+  /// socket uses plain codecs and rejects the peer's first compressed frame as
+  /// [`WebSocketError::ReservedBitsNotZero`].
+  ///
+  /// Calling this more than once is last-call-wins: the most recent agreement
+  /// replaces any previous one, and the replaced `Negotiated` is dropped
+  /// without minting codecs.
+  #[cfg_attr(docsrs, doc(cfg(feature = "permessage-deflate")))]
+  #[must_use]
+  pub fn with_permessage_deflate(
+    mut self,
+    negotiated: Negotiated,
+    encoder_config: EncoderConfig,
+  ) -> Self {
+    self.permessage_deflate = Some((negotiated, encoder_config));
+    self
+  }
 }
 
 /// Try to upgrade a received `hyper::Request` to a websocket connection.
@@ -158,6 +203,8 @@ pub fn upgrade<B>(
 
   let stream = UpgradeFut {
     inner: hyper::upgrade::on(request),
+    #[cfg(feature = "permessage-deflate")]
+    permessage_deflate: None,
   };
 
   Ok((response, stream))
@@ -226,9 +273,18 @@ impl std::future::Future for UpgradeFut {
       Poll::Pending => return Poll::Pending,
       Poll::Ready(x) => x,
     };
-    Poll::Ready(Ok(WebSocket::after_handshake(
-      TokioIo::new(upgraded?),
-      Role::Server,
-    )))
+    let stream = TokioIo::new(upgraded?);
+    #[cfg(feature = "permessage-deflate")]
+    if let Some((negotiated, encoder_config)) = this.permessage_deflate.take() {
+      return Poll::Ready(Ok(
+        WebSocket::after_handshake_with_permessage_deflate(
+          stream,
+          Role::Server,
+          negotiated,
+          encoder_config,
+        ),
+      ));
+    }
+    Poll::Ready(Ok(WebSocket::after_handshake(stream, Role::Server)))
   }
 }
